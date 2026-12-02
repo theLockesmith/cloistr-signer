@@ -206,15 +206,12 @@ func (s *Signer) Start(ctx context.Context) error {
 					"pubkey", key.Pubkey[:16]+"...", "method", string(method))
 				continue
 			}
-			if crypto.IsEncrypted(privateKey) && s.encryptor != nil {
-				decrypted, err := s.encryptor.Decrypt(privateKey)
-				if err != nil {
-					slog.Error("failed to decrypt key", "pubkey", key.Pubkey[:16]+"...", "error", err)
-					continue
-				}
-				privateKey = decrypted
+			decrypted, err := s.serverHeldKey(privateKey)
+			if err != nil {
+				slog.Error("key not loaded", "pubkey", key.Pubkey[:16]+"...", "error", err)
+				continue
 			}
-			s.keys[key.Pubkey] = privateKey
+			s.keys[key.Pubkey] = decrypted
 		}
 
 		// Relay config + proxy registration already handled above (hoisted so Vault
@@ -2230,6 +2227,27 @@ func (s *Signer) sendResponse(ctx context.Context, signerPubkey, privateKey, cli
 	)
 }
 
+// errUnprefixedKey: a stored nsec with no format prefix is legacy plaintext
+// (written by a signer that once ran without ENCRYPTION_KEY) or unknown. It is
+// never loaded as-is; re-store it encrypted first.
+var errUnprefixedKey = errors.New("stored key has no encryption prefix (plaintext or unknown format); refused")
+
+// serverHeldKey decrypts a server-held ("enc:") key. User-held formats are
+// handled by the callers before this; anything else is refused.
+func (s *Signer) serverHeldKey(material string) (string, error) {
+	if !crypto.IsEncrypted(material) {
+		return "", errUnprefixedKey
+	}
+	if s.encryptor == nil {
+		return "", errors.New("no encryptor for a server-held key")
+	}
+	pt, err := s.encryptor.Decrypt(material)
+	if err != nil {
+		return "", fmt.Errorf("decrypt server-held key: %w", err)
+	}
+	return pt, nil
+}
+
 // resolveSigningKey returns the private key for pubkey, loading it from storage
 // if this process has not got it in memory.
 //
@@ -2275,14 +2293,12 @@ func (s *Signer) resolveSigningKey(ctx context.Context, pubkey string) (string, 
 		// the caller decides how to surface it.
 		return s.restoreUserHeldKey(ctx, pubkey)
 	}
-	if crypto.IsEncrypted(material) && s.encryptor != nil {
-		decrypted, decErr := s.encryptor.Decrypt(material)
-		if decErr != nil {
-			slog.Error("failed to decrypt key on demand", "pubkey", pubkey[:16]+"...", "error", decErr)
-			return "", false
-		}
-		material = decrypted
+	decrypted, decErr := s.serverHeldKey(material)
+	if decErr != nil {
+		slog.Error("key not loaded on demand", "pubkey", pubkey[:16]+"...", "error", decErr)
+		return "", false
 	}
+	material = decrypted
 
 	// Cache so the next request on this pod takes the fast path.
 	s.keysLock.Lock()
