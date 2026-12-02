@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
@@ -89,7 +88,7 @@ func (c *Client) LookupSelfTTL(ctx context.Context) (time.Duration, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
+		bodyBytes := readVaultErrorBody(resp.Body)
 		if resp.StatusCode == http.StatusForbidden {
 			return 0, fmt.Errorf("%w (status %d): %s", ErrTokenInvalid, resp.StatusCode, string(bodyBytes))
 		}
