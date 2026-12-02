@@ -21,6 +21,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/auth"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/discovery"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/logintime"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/seal"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
@@ -935,6 +936,10 @@ func (h *Handler) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Times each step and writes the sign-in's log line on the way out.
+	lt := logintime.Start()
+	defer lt.Finish()
+
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -943,6 +948,7 @@ func (h *Handler) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		lt.Fail("bad_request")
 		h.jsonError(w, http.StatusBadRequest, "Invalid request")
 		return
 	}
@@ -951,16 +957,25 @@ func (h *Handler) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 	// limits, lockout on wrong passwords and wrong MFA codes, and single-use
 	// backup codes. This endpoint once had none of them.
 	guard := h.authGuard()
+	lt.Step("decode")
 	attempt, ok := guard.Begin(r, req.Username)
+	lt.Step("guard")
 	if !ok {
+		lt.Fail("rate_limited")
 		h.jsonError(w, http.StatusTooManyRequests, "Too many attempts; try again later")
 		return
 	}
-	defer attempt.End(r.Context())
+	defer func() {
+		lt.Step("handler")
+		attempt.End(r.Context())
+		lt.Step("guard_end")
+	}()
 
 	// Get user
 	user, err := h.storage.GetUserByUsername(r.Context(), req.Username)
+	lt.Step("user_lookup")
 	if err != nil {
+		lt.Fail("unknown_user")
 		attempt.Fail(r.Context(), nil, "unknown user")
 		h.jsonError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
@@ -968,12 +983,16 @@ func (h *Handler) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 
 	// Check lockout
 	if user.LockedUntil != nil && time.Now().Before(*user.LockedUntil) {
+		lt.Fail("locked")
 		h.jsonError(w, http.StatusForbidden, "Account locked")
 		return
 	}
 
 	// Verify password
-	if !auth.VerifyPassword(req.Password, user.PasswordHash) {
+	passwordOK := auth.VerifyPassword(req.Password, user.PasswordHash)
+	lt.Step("bcrypt")
+	if !passwordOK {
+		lt.Fail("password")
 		attempt.Fail(r.Context(), user, "password")
 		h.jsonError(w, http.StatusUnauthorized, "Invalid credentials")
 		return
@@ -982,12 +1001,16 @@ func (h *Handler) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 	// Check MFA
 	if user.MFAEnabled {
 		if req.MFACode == "" {
+			lt.Fail("mfa_required")
 			h.jsonResponse(w, http.StatusOK, map[string]interface{}{
 				"mfa_required": true,
 			})
 			return
 		}
-		if !guard.CheckMFA(r.Context(), user, req.MFACode) {
+		mfaOK := guard.CheckMFA(r.Context(), user, req.MFACode)
+		lt.Step("mfa")
+		if !mfaOK {
+			lt.Fail("mfa")
 			attempt.Fail(r.Context(), user, "mfa")
 			h.jsonError(w, http.StatusUnauthorized, "Invalid MFA code")
 			return
@@ -996,10 +1019,12 @@ func (h *Handler) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 
 	// Reset failed logins
 	h.storage.ResetFailedLogins(r.Context(), user.ID)
+	lt.Step("reset_failed_logins")
 
 	// Create database session for activity tracking
 	sessionID, err := auth.GenerateSessionID()
 	if err != nil {
+		lt.Fail("session_error")
 		h.jsonError(w, http.StatusInternalServerError, "Failed to create session")
 		return
 	}
@@ -1028,10 +1053,12 @@ func (h *Handler) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 		slog.Warn("failed to create user session", "error", err)
 		// Continue anyway - session tracking is not critical
 	}
+	lt.Step("session_create")
 
 	// Generate token with session ID
 	token, _, err := auth.GenerateJWTWithSession(h.authConfig, user.ID, user.Username, sessionID)
 	if err != nil {
+		lt.Fail("token_error")
 		h.jsonError(w, http.StatusInternalServerError, "Failed to generate token")
 		return
 	}
@@ -1039,7 +1066,8 @@ func (h *Handler) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 	// Set parent-domain session cookie for cross-subdomain SSO.
 	http.SetCookie(w, h.newAuthCookie(token, expiresAt))
 
-	slog.Info("user logged in", "username", user.Username, "remember", req.Remember)
+	// Logged by lt.Finish once the response is written, with duration_ms.
+	lt.Succeed("username", user.Username, "remember", req.Remember)
 
 	h.jsonResponse(w, http.StatusOK, map[string]interface{}{
 		"success":  true,
