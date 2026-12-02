@@ -18,7 +18,7 @@ func TestRewrapKeyCiphertext(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { s.Close() })
+			t.Cleanup(func() { _ = s.Close() })
 			return s
 		},
 		// Production's backend. Skips locally without TEST_DATABASE_URL; CI sets it.
