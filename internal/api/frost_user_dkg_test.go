@@ -96,6 +96,13 @@ func (e *frostTestEnv) close() {
 // three DKG endpoints with auth.
 func setupFrostTestEnv(t *testing.T) *frostTestEnv {
 	t.Helper()
+	return setupFrostTestEnvWithStore(t, storage.NewMemoryStorage())
+}
+
+// setupFrostTestEnvWithStore is setupFrostTestEnv over a given backend, so a
+// test can drive the same endpoints against a real SQL store.
+func setupFrostTestEnvWithStore(t *testing.T, store storage.Storage) *frostTestEnv {
+	t.Helper()
 
 	// Mock Vault server. Pattern copied from integration_test.go's
 	// TestIntegration_FullFlow_WithVault and trimmed to what FROST needs.
@@ -174,7 +181,6 @@ func setupFrostTestEnv(t *testing.T) *frostTestEnv {
 		json.NewEncoder(w).Encode(map[string]interface{}{"errors": []string{"permission denied"}})
 	}))
 
-	store := storage.NewMemoryStorage()
 	cfg := &config.Config{
 		Auth: config.AuthConfig{
 			JWTSecret:                "frost-test-secret-32-chars-long!",
