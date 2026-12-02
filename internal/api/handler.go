@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -2765,8 +2766,13 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 			slog.Info("migrated legacy server-held keys at login", "user_id", userID, "count", n)
 		}
 		h.loadUserPassphraseKeys(ctx, userID, passphrase)
-		h.sealSessionKeys(ctx, userID, sessionID, stay)
-		h.publishLoadedKeys(ctx)
+		// A first login that still has per-key-salt (pbk:) keys to read pays one
+		// derivation per key and can outlast ctx; the steps after loading get
+		// their own budget so they do not start on an expired context.
+		after, cancelAfter := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancelAfter()
+		h.sealSessionKeys(after, userID, sessionID, stay)
+		h.publishLoadedKeys(after)
 	}(user.ID, req.Password)
 
 	// Update last login. LastLoginIP intentionally not set (see above). Like the
@@ -3202,22 +3208,60 @@ func (h *Handler) rewrapPassphraseKeys(ctx context.Context, userID, oldPassphras
 		return nil, 0, fmt.Errorf("list keys: %w", err)
 	}
 
-	// Compute every re-wrap before persisting any of it.
+	// Compute every re-wrap before persisting any of it. Everything lands in the
+	// pbk2: format under one fresh user salt, so the next login derives once.
 	type pending struct {
 		key   *storage.Key
-		oldCT string
+		oldCT string // the ciphertext that actually decrypted: what rollback restores
 		newCT string
 	}
-	var todo []pending
+	var (
+		todo     []pending
+		oldPE    *crypto.PassphraseEncryptor
+		newPE    *crypto.PassphraseEncryptor
+		verifier *crypto.PassphraseEncryptor
+		newSalt  []byte
+	)
 	for _, k := range keys {
 		if k == nil || !crypto.IsPassphraseEncrypted(k.EncryptedNsec) {
 			continue
 		}
-		newCT, err := crypto.ReWrap(oldPassphrase, newPassphrase, k.EncryptedNsec)
+		if oldPE == nil {
+			if oldPE, err = crypto.NewPassphraseEncryptor(oldPassphrase); err != nil {
+				return nil, 0, fmt.Errorf("old passphrase: %w", err)
+			}
+			if newPE, err = crypto.NewPassphraseEncryptor(newPassphrase); err != nil {
+				return nil, 0, fmt.Errorf("new passphrase: %w", err)
+			}
+			// Separate instance: its check re-derives the KEK instead of reusing
+			// newPE's cached one, so a bad derivation cannot verify itself.
+			if verifier, err = crypto.NewPassphraseEncryptor(newPassphrase); err != nil {
+				return nil, 0, fmt.Errorf("new passphrase: %w", err)
+			}
+			if newSalt, err = crypto.NewUserSalt(); err != nil {
+				return nil, 0, err
+			}
+		}
+		readable := k.EncryptedNsec
+		plaintext, derr := oldPE.Decrypt(readable)
+		if derr != nil {
+			if prev, perr := h.storage.GetKeyPrevCiphertext(ctx, k.ID); perr == nil && prev != "" {
+				if pt, err := oldPE.Decrypt(prev); err == nil {
+					plaintext, readable, derr = pt, prev, nil
+				}
+			}
+		}
+		if derr != nil {
+			return nil, 0, fmt.Errorf("re-wrap key %s: re-wrap failed to decrypt under old passphrase: %w", k.ID, derr)
+		}
+		newCT, err := newPE.EncryptWithUserSalt(plaintext, newSalt)
 		if err != nil {
 			return nil, 0, fmt.Errorf("re-wrap key %s: %w", k.ID, err)
 		}
-		todo = append(todo, pending{key: k, oldCT: k.EncryptedNsec, newCT: newCT})
+		if got, err := verifier.Decrypt(newCT); err != nil || got != plaintext {
+			return nil, 0, fmt.Errorf("re-wrap key %s: new ciphertext did not decrypt back to the key", k.ID)
+		}
+		todo = append(todo, pending{key: k, oldCT: readable, newCT: newCT})
 	}
 	if len(todo) == 0 {
 		return nil, 0, nil
@@ -3724,19 +3768,24 @@ func (h *Handler) loadUserPassphraseKeys(ctx context.Context, userID, passphrase
 		return
 	}
 
-	// Built once: PBKDF2 at 600k iterations is deliberately expensive, and the
-	// encryptor caches nothing across instances.
+	// Built once and caches the KEK per salt: PBKDF2 at 600k iterations is
+	// deliberately expensive, and every pbk2: key shares the user's salt, so a
+	// user with any number of pbk2: keys pays for one derivation here.
 	pe, err := crypto.NewPassphraseEncryptor(passphrase)
 	if err != nil {
 		return
 	}
-
+	var readable []loadedPassphraseKey // keys whose CURRENT ciphertext decrypted
 	loadedCount := 0
 	for _, key := range keys {
 		if !crypto.IsPassphraseEncrypted(key.EncryptedNsec) {
 			continue
 		}
 		privateKey, err := pe.Decrypt(key.EncryptedNsec)
+		viaPrev := false
+		if err != nil {
+			privateKey, viaPrev, err = h.decryptRetainedCiphertext(pe, key, err)
+		}
 		if err != nil {
 			// Expected for keys wrapped under a previous passphrase that a
 			// password change failed to re-wrap; not fatal for the others.
@@ -3744,17 +3793,161 @@ func (h *Handler) loadUserPassphraseKeys(ctx context.Context, userID, passphrase
 				"user_id", userID, "pubkey", key.Pubkey[:16]+"...", "error", err)
 			continue
 		}
+		// Registered before any re-wrap below: a key signs as soon as it is read.
 		if key.IsProxy() {
 			h.signer.RegisterProxyKey(key.Pubkey, privateKey, key.BunkerURI)
 		} else {
 			h.signer.RegisterKey(key.Pubkey, privateKey)
 		}
 		loadedCount++
+
+		if viaPrev {
+			// Both copies are left exactly as they are. Re-wrapping would make the
+			// unreadable current copy the retained one and lose the good copy.
+			slog.Error("passphrase-wrapped key readable only from its retained previous ciphertext; not re-wrapping",
+				"user_id", userID, "pubkey", key.Pubkey[:16]+"...")
+			continue
+		}
+		readable = append(readable, loadedPassphraseKey{key: key, plaintext: privateKey})
 	}
 
 	if loadedCount > 0 {
 		slog.Info("loaded passphrase-wrapped keys for user", "user_id", userID, "count", loadedCount)
 	}
+
+	// The user salt comes only from keys that actually decrypted, so a corrupt
+	// ciphertext can never choose the salt the others move to.
+	userSalt := userPassphraseSalt(readable)
+	var todo []loadedPassphraseKey
+	for _, t := range readable {
+		if needsUserSaltRewrap(t.key.EncryptedNsec, userSalt) {
+			todo = append(todo, t)
+		}
+	}
+	if len(todo) > 0 {
+		h.rewrapToUserSalt(userID, passphrase, pe, userSalt, todo)
+	}
+}
+
+// loadedPassphraseKey is a key the loader read and may re-wrap.
+type loadedPassphraseKey struct {
+	key       *storage.Key
+	plaintext string
+}
+
+// passphraseStoreTimeout bounds each storage call the loader makes after its
+// initial listing. Those calls get their own context rather than the caller's: a
+// first login with many pbk: keys spends a derivation per key and can run past
+// the caller's deadline before it reaches them.
+const passphraseStoreTimeout = 10 * time.Second
+
+// decryptRetainedCiphertext tries the ciphertext a key held before its last
+// re-wrap, for when the current one will not decrypt. It returns the original
+// error when there is no retained copy or it does not decrypt either.
+func (h *Handler) decryptRetainedCiphertext(pe *crypto.PassphraseEncryptor, key *storage.Key, currentErr error) (string, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), passphraseStoreTimeout)
+	defer cancel()
+	prev, err := h.storage.GetKeyPrevCiphertext(ctx, key.ID)
+	if err != nil || prev == "" {
+		return "", false, currentErr
+	}
+	pt, err := pe.Decrypt(prev)
+	if err != nil {
+		return "", false, currentErr
+	}
+	return pt, true, nil
+}
+
+// userPassphraseSalt returns the salt the user's readable pbk2: keys share: the most
+// common one if earlier logins raced and left more than one, ties broken by byte
+// order so every replica picks the same. Nil if the user has no pbk2: key yet.
+func userPassphraseSalt(keys []loadedPassphraseKey) []byte {
+	counts := make(map[string]int)
+	for _, t := range keys {
+		k := t.key
+		if k == nil || !crypto.IsPassphraseEncryptedV2(k.EncryptedNsec) {
+			continue
+		}
+		if salt, err := crypto.PassphraseSalt(k.EncryptedNsec); err == nil {
+			counts[string(salt)]++
+		}
+	}
+	var best string
+	bestN := 0
+	for salt, n := range counts {
+		if n > bestN || (n == bestN && salt < best) {
+			best, bestN = salt, n
+		}
+	}
+	if bestN == 0 {
+		return nil
+	}
+	return []byte(best)
+}
+
+// needsUserSaltRewrap reports whether a passphrase-wrapped key is not yet in the
+// pbk2: format under the user's salt.
+func needsUserSaltRewrap(ciphertext string, userSalt []byte) bool {
+	if !crypto.IsPassphraseEncryptedV2(ciphertext) {
+		return true
+	}
+	salt, err := crypto.PassphraseSalt(ciphertext)
+	return err == nil && userSalt != nil && !bytes.Equal(salt, userSalt)
+}
+
+// rewrapToUserSalt moves keys the loader just read onto the pbk2: format under
+// the user's salt (a fresh one if the user has no pbk2: key yet).
+//
+// The stored copy is never destroyed: each new ciphertext is decrypted back and
+// compared with the key before anything is written, and RewrapKeyCiphertext
+// keeps the old ciphertext as the key's previous one in the same write, only if
+// the key still holds it. A failure or an interruption at any point leaves every
+// key readable, in whichever format it was in, and the next login resumes.
+func (h *Handler) rewrapToUserSalt(userID, passphrase string, pe *crypto.PassphraseEncryptor, userSalt []byte, todo []loadedPassphraseKey) {
+	if userSalt == nil {
+		var err error
+		if userSalt, err = crypto.NewUserSalt(); err != nil {
+			slog.Error("pbk2 re-wrap skipped: no user salt", "user_id", userID, "error", err)
+			return
+		}
+	}
+	// Separate instance, so the check re-derives the KEK instead of trusting the
+	// one pe cached while encrypting.
+	verifier, err := crypto.NewPassphraseEncryptor(passphrase)
+	if err != nil {
+		return
+	}
+	method := string(crypto.EncryptionMethodPassphrase)
+
+	done := 0
+	for _, t := range todo {
+		newCT, err := pe.EncryptWithUserSalt(t.plaintext, userSalt)
+		if err != nil {
+			slog.Error("pbk2 re-wrap: encrypt failed, key left as-is",
+				"user_id", userID, "pubkey", t.key.Pubkey[:16]+"...", "error", err)
+			continue
+		}
+		if got, err := verifier.Decrypt(newCT); err != nil || got != t.plaintext {
+			slog.Error("pbk2 re-wrap: new ciphertext did not decrypt back to the key, key left as-is",
+				"user_id", userID, "pubkey", t.key.Pubkey[:16]+"...")
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), passphraseStoreTimeout)
+		err = h.storage.RewrapKeyCiphertext(ctx, t.key.ID, t.key.EncryptedNsec, newCT, method)
+		cancel()
+		switch {
+		case errors.Is(err, storage.ErrCiphertextChanged):
+			slog.Info("pbk2 re-wrap: key changed since it was read, left to its new writer",
+				"user_id", userID, "pubkey", t.key.Pubkey[:16]+"...")
+		case err != nil:
+			slog.Warn("pbk2 re-wrap: write failed, key left as-is",
+				"user_id", userID, "pubkey", t.key.Pubkey[:16]+"...", "error", err)
+		default:
+			done++
+		}
+	}
+	slog.Info("re-wrapped passphrase keys under the user salt",
+		"user_id", userID, "rewrapped", done, "attempted", len(todo))
 }
 
 func (h *Handler) loadUserVaultKeys(ctx context.Context, userID, vaultToken string) {
