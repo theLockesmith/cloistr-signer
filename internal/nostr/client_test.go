@@ -316,3 +316,20 @@ func TestInternalURLFor(t *testing.T) {
 		t.Errorf("internalURLFor with no mappings = %q, want unchanged", got)
 	}
 }
+
+// DialURL is what the nostrconnect ack logs beside the requested relay, so a
+// log reader can tell the public host was never dialled.
+func TestDialURLMatchesPublishMapping(t *testing.T) {
+	c := NewClient([]string{"ws://cloistr-relay.cloistr.svc.cluster.local"})
+	c.SetPublicURLMappings(map[string]string{
+		"ws://cloistr-relay.cloistr.svc.cluster.local": "wss://relay.cloistr.xyz",
+	})
+	for _, u := range []string{"wss://relay.cloistr.xyz", "ws://cloistr-relay.cloistr.svc.cluster.local", "wss://other.example.com"} {
+		if got, want := c.DialURL(u), c.internalURLFor(u); got != want {
+			t.Errorf("DialURL(%q) = %q, want %q", u, got, want)
+		}
+	}
+	if got := c.DialURL("wss://relay.cloistr.xyz"); got != "ws://cloistr-relay.cloistr.svc.cluster.local" {
+		t.Errorf("DialURL(public) = %q, want the internal URL", got)
+	}
+}

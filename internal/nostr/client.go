@@ -85,6 +85,13 @@ func (c *Client) internalURLFor(url string) string {
 	return url
 }
 
+// DialURL reports the URL PublishToRelay actually connects to for relayURL:
+// a known public relay URL is replaced by its internal URL, anything else is
+// unchanged. For logging beside the URL a client asked for.
+func (c *Client) DialURL(relayURL string) string {
+	return c.internalURLFor(relayURL)
+}
+
 // Connect establishes connections to all configured relays
 func (c *Client) Connect(ctx context.Context) error {
 	c.mu.Lock()
