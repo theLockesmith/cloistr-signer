@@ -2760,19 +2760,25 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 	unlockDone := h.keyLoads.begin(user.ID)
 	go func(userID, passphrase string) {
 		defer unlockDone()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if n := h.rewrapLegacyLocalKeys(ctx, userID, passphrase); n > 0 {
-			slog.Info("migrated legacy server-held keys at login", "user_id", userID, "count", n)
+		// Each step gets its own budget. They used to share one 30s context, and
+		// a user with many keys spent it in the first step: staging, 75 keys,
+		// the legacy re-wrap timed out after 35 and the passphrase load then
+		// failed to even list the keys, so none of them loaded.
+		step := func(f func(ctx context.Context)) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			f(ctx)
 		}
-		h.loadUserPassphraseKeys(ctx, userID, passphrase)
-		// A first login that still has per-key-salt (pbk:) keys to read pays one
-		// derivation per key and can outlast ctx; the steps after loading get
-		// their own budget so they do not start on an expired context.
-		after, cancelAfter := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancelAfter()
-		h.sealSessionKeys(after, userID, sessionID, stay)
-		h.publishLoadedKeys(after)
+		step(func(ctx context.Context) {
+			if n := h.rewrapLegacyLocalKeys(ctx, userID, passphrase); n > 0 {
+				slog.Info("migrated legacy server-held keys at login", "user_id", userID, "count", n)
+			}
+		})
+		step(func(ctx context.Context) { h.loadUserPassphraseKeys(ctx, userID, passphrase) })
+		step(func(ctx context.Context) {
+			h.sealSessionKeys(ctx, userID, sessionID, stay)
+			h.publishLoadedKeys(ctx)
+		})
 	}(user.ID, req.Password)
 
 	// Update last login. LastLoginIP intentionally not set (see above). Like the
@@ -3700,6 +3706,14 @@ func (h *Handler) rewrapLegacyLocalKeys(ctx context.Context, userID, passphrase 
 	if err != nil {
 		return 0
 	}
+	// Straight to pbk2: under one salt for this pass: one derivation for the
+	// batch instead of one per key (75 keys used to outlast the login's budget).
+	// If the user already has pbk2: keys under another salt, the load that
+	// follows moves the minority onto the majority salt, with both KEKs cached.
+	var (
+		salt     []byte
+		verifier *crypto.PassphraseEncryptor
+	)
 
 	migrated := 0
 	for _, key := range keys {
@@ -3721,13 +3735,33 @@ func (h *Handler) rewrapLegacyLocalKeys(ctx context.Context, userID, passphrase 
 			continue
 		}
 
-		newCiphertext, err := pe.Encrypt(privateKey)
+		if salt == nil {
+			if salt, err = crypto.NewUserSalt(); err != nil {
+				return migrated
+			}
+			// Independent instance: the check re-derives the KEK rather than
+			// trusting the one pe cached while encrypting.
+			if verifier, err = crypto.NewPassphraseEncryptor(passphrase); err != nil {
+				return migrated
+			}
+		}
+		newCiphertext, err := pe.EncryptWithUserSalt(privateKey, salt)
 		if err != nil {
 			slog.Error("legacy re-wrap: re-encrypt failed, leaving key as-is",
 				"user_id", userID, "pubkey", key.Pubkey[:16]+"...", "error", err)
 			continue
 		}
-		if err := h.storage.UpdateKeyEncryption(ctx, key.ID, newCiphertext, string(crypto.EncryptionMethodPassphrase)); err != nil {
+		// The server-held copy is replaced, not retained (retaining it would keep
+		// the key server-decryptable), so the replacement must be proven first.
+		if got, err := verifier.Decrypt(newCiphertext); err != nil || got != privateKey {
+			slog.Error("legacy re-wrap: new ciphertext did not decrypt back to the key, leaving key as-is",
+				"user_id", userID, "pubkey", key.Pubkey[:16]+"...")
+			continue
+		}
+		wctx, cancel := context.WithTimeout(context.Background(), passphraseStoreTimeout)
+		err = h.storage.UpdateKeyEncryption(wctx, key.ID, newCiphertext, string(crypto.EncryptionMethodPassphrase))
+		cancel()
+		if err != nil {
 			slog.Error("legacy re-wrap: persisting new ciphertext failed, original retained",
 				"user_id", userID, "pubkey", key.Pubkey[:16]+"...", "error", err)
 			continue

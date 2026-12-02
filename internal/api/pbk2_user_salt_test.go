@@ -393,3 +393,47 @@ func TestDecryptOwnedKey_FallsBackToRetainedCiphertext(t *testing.T) {
 		})
 	}
 }
+
+// Legacy server-held keys move straight to pbk2: under one salt: the batch
+// costs a constant number of derivations, not one per key. On staging, 75 keys
+// at one derivation each ran past the login's budget after 35 keys. Fails on
+// the per-key pbk: re-wrap.
+func TestRewrapLegacyLocalKeys_ManyKeysConstantDerivations(t *testing.T) {
+	ctx := context.Background()
+	serverKey, _ := crypto.GenerateKey()
+	h, store := newWrapTestHandler(t, serverKey)
+	const owner, n = "owner-legacy-many", 10
+	keys := seedKeys(t, store, owner, n, func(priv string) string {
+		ct, err := h.encryptor.Encrypt(priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ct
+	})
+
+	before := crypto.KDFDerivations()
+	if got := h.rewrapLegacyLocalKeys(ctx, owner, pbk2Pass); got != n {
+		t.Fatalf("migrated %d keys, want %d", got, n)
+	}
+	// One to encrypt the batch, one for the independent verify.
+	if got := crypto.KDFDerivations() - before; got > 2 {
+		t.Fatalf("legacy re-wrap of %d keys ran %d derivations; want at most 2", n, got)
+	}
+	_, v1, salts := storedState(t, store, keys)
+	if v1 != 0 || len(salts) != 1 {
+		t.Fatalf("after legacy re-wrap: %d not pbk2, %d salts; want 0 and 1", v1, len(salts))
+	}
+	for _, k := range keys {
+		if prev, _ := store.GetKeyPrevCiphertext(ctx, k.id); prev != "" {
+			t.Fatal("a server-decryptable copy was retained; it must be replaced, not kept")
+		}
+	}
+
+	unloadAll(h, keys)
+	before = crypto.KDFDerivations()
+	h.loadUserPassphraseKeys(ctx, owner, pbk2Pass)
+	if got := crypto.KDFDerivations() - before; got != 1 {
+		t.Fatalf("login after legacy re-wrap ran %d derivations; want 1", got)
+	}
+	assertAllLoaded(t, h, keys, "login after legacy re-wrap")
+}
