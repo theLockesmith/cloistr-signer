@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -97,23 +99,25 @@ func main() {
 		relayClient.SetPublicURLMappings(cfg.RelayPublicMappings)
 	}
 
-	// Initialize encryptor for key encryption at rest
-	var encryptor *crypto.Encryptor
-	if cfg.Storage.EncryptionKey != "" {
-		var err error
-		encryptor, err = crypto.NewEncryptor(cfg.Storage.EncryptionKey)
-		if err != nil {
-			slog.Error("failed to initialize encryptor", "error", err)
-			os.Exit(1)
-		}
-		slog.Info("key encryption enabled")
-	} else {
-		slog.Warn("ENCRYPTION_KEY not set, keys will be stored unencrypted")
+	// Initialize encryptor for key encryption at rest. ENCRYPTION_KEY is
+	// required: without it the signer would store new keys in plaintext and
+	// could not read its own (encrypted) identity, so it refuses to start.
+	encryptor, err := newRequiredEncryptor(cfg.Storage.EncryptionKey)
+	if err != nil {
+		slog.Error("refusing to start", "error", err)
+		os.Exit(1)
 	}
+	slog.Info("key encryption enabled")
 
 	// Load or generate signer identity keypair
 	// This is a dedicated key for the signer itself (NIP-42 auth, admin DMs, etc.)
-	signerPrivkey, signerPubkey := loadOrGenerateSignerIdentity(context.Background(), store, encryptor)
+	// A new identity is generated ONLY when none is stored; any failure to read
+	// or decrypt the stored one stops the signer rather than overwriting it.
+	signerPrivkey, signerPubkey, err := loadOrGenerateSignerIdentity(context.Background(), store, encryptor)
+	if err != nil {
+		slog.Error("refusing to start: signer identity unavailable", "error", err)
+		os.Exit(1)
+	}
 
 	// Set auth key for NIP-42 relay authentication
 	// Priority: RELAY_AUTH_KEY env var > signer identity
@@ -560,55 +564,79 @@ const signerIdentityKey = "signer_identity_privkey"
 // loadOrGenerateSignerIdentity loads the signer's dedicated identity keypair from storage,
 // or generates a new one if it doesn't exist. This key is used for NIP-42 relay auth
 // and admin DM communication.
-func loadOrGenerateSignerIdentity(ctx context.Context, store storage.Storage, encryptor *crypto.Encryptor) (privkey, pubkey string) {
-	// Try to load existing identity
-	storedPrivkey, err := store.GetSetting(ctx, signerIdentityKey)
-	if err == nil {
-		// Decrypt if encrypted
-		if encryptor != nil && crypto.IsEncrypted(storedPrivkey) {
-			decrypted, err := encryptor.Decrypt(storedPrivkey)
-			if err != nil {
-				slog.Error("failed to decrypt signer identity", "error", err)
-				return "", ""
-			}
-			storedPrivkey = decrypted
-		}
-
-		pubkey, err := gonostr.GetPublicKey(storedPrivkey)
-		if err == nil {
-			slog.Info("loaded signer identity", "pubkey", pubkey)
-			return storedPrivkey, pubkey
-		}
-		slog.Warn("stored signer identity invalid, regenerating", "error", err)
+func loadOrGenerateSignerIdentity(ctx context.Context, store storage.Storage, encryptor *crypto.Encryptor) (privkey, pubkey string, err error) {
+	if encryptor == nil {
+		return "", "", errors.New("no encryptor: ENCRYPTION_KEY is required")
+	}
+	stored, err := store.GetSetting(ctx, signerIdentityKey)
+	switch {
+	case err == nil:
+		return loadStoredSignerIdentity(ctx, store, encryptor, stored)
+	case !errors.Is(err, storage.ErrSettingNotFound):
+		// A read error is not "no identity": regenerating here would overwrite it.
+		return "", "", fmt.Errorf("read signer identity: %w", err)
 	}
 
-	// Generate new identity
+	// No identity stored yet: generate one and store it encrypted.
 	privkey = gonostr.GeneratePrivateKey()
 	pubkey, err = gonostr.GetPublicKey(privkey)
 	if err != nil {
-		slog.Error("failed to derive pubkey from generated key", "error", err)
-		return "", ""
+		return "", "", fmt.Errorf("derive pubkey from generated key: %w", err)
 	}
+	encrypted, err := encryptor.Encrypt(privkey)
+	if err != nil {
+		return "", "", fmt.Errorf("encrypt signer identity: %w", err)
+	}
+	if err := store.SetSetting(ctx, signerIdentityKey, encrypted); err != nil {
+		return "", "", fmt.Errorf("store signer identity: %w", err)
+	}
+	slog.Info("generated new signer identity", "pubkey", pubkey)
+	return privkey, pubkey, nil
+}
 
-	// Encrypt before storing
-	toStore := privkey
-	if encryptor != nil {
+// loadStoredSignerIdentity decrypts and validates a stored identity. It never
+// replaces it: a stored value that will not decrypt or is not a valid key is an
+// error (wrong or rotated ENCRYPTION_KEY, corrupted row), never a reason to
+// generate a new identity. A legacy plaintext identity, written by a signer that
+// once ran without ENCRYPTION_KEY, is kept and re-stored encrypted.
+func loadStoredSignerIdentity(ctx context.Context, store storage.Storage, encryptor *crypto.Encryptor, stored string) (string, string, error) {
+	privkey := stored
+	if crypto.IsEncrypted(stored) {
+		decrypted, err := encryptor.Decrypt(stored)
+		if err != nil {
+			return "", "", fmt.Errorf("decrypt stored signer identity (wrong ENCRYPTION_KEY?): %w", err)
+		}
+		privkey = decrypted
+	}
+	pubkey, err := gonostr.GetPublicKey(privkey)
+	if err != nil {
+		return "", "", fmt.Errorf("stored signer identity is not a valid key: %w", err)
+	}
+	if !crypto.IsEncrypted(stored) {
 		encrypted, err := encryptor.Encrypt(privkey)
 		if err != nil {
-			slog.Error("failed to encrypt signer identity", "error", err)
-			return "", ""
+			return "", "", fmt.Errorf("encrypt legacy plaintext signer identity: %w", err)
 		}
-		toStore = encrypted
+		if err := store.SetSetting(ctx, signerIdentityKey, encrypted); err != nil {
+			return "", "", fmt.Errorf("re-store legacy plaintext signer identity encrypted: %w", err)
+		}
+		slog.Warn("signer identity was stored in plaintext; re-stored encrypted", "pubkey", pubkey)
 	}
+	slog.Info("loaded signer identity", "pubkey", pubkey)
+	return privkey, pubkey, nil
+}
 
-	// Store the identity
-	if err := store.SetSetting(ctx, signerIdentityKey, toStore); err != nil {
-		slog.Error("failed to store signer identity", "error", err)
-		return "", ""
+// newRequiredEncryptor builds the at-rest encryptor. An empty key is an error:
+// there is no plaintext mode.
+func newRequiredEncryptor(key string) (*crypto.Encryptor, error) {
+	if key == "" {
+		return nil, errors.New("ENCRYPTION_KEY is not set; the signer will not store keys unencrypted")
 	}
-
-	slog.Info("generated new signer identity", "pubkey", pubkey)
-	return privkey, pubkey
+	enc, err := crypto.NewEncryptor(key)
+	if err != nil {
+		return nil, fmt.Errorf("invalid ENCRYPTION_KEY: %w", err)
+	}
+	return enc, nil
 }
 
 // frostEncryptorAdapter wraps crypto.Encryptor to implement frost.Encryptor

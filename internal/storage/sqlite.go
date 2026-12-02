@@ -2002,7 +2002,7 @@ func (ss *SQLiteStorage) GetSetting(ctx context.Context, key string) (string, er
 	var value string
 	err := ss.db.QueryRowContext(ctx, `SELECT value FROM signer_settings WHERE key = ?`, key).Scan(&value)
 	if err == sql.ErrNoRows {
-		return "", errors.New("setting not found")
+		return "", ErrSettingNotFound
 	}
 	return value, err
 }

@@ -739,7 +739,8 @@ func (d *DistributedDKG) finalizeDKG(ctx context.Context, sessionID string, mySh
 			return
 		}
 	} else {
-		encryptedShare = myShareBytes
+		slog.Error("no encryptor: refusing to store FROST share unencrypted")
+		return
 	}
 
 	// Build key share in library format for storage
@@ -754,7 +755,8 @@ func (d *DistributedDKG) finalizeDKG(ctx context.Context, sessionID string, mySh
 			return
 		}
 	} else {
-		encryptedShare = keyShareData
+		slog.Error("no encryptor: refusing to store FROST share unencrypted")
+		return
 	}
 
 	frostShare := &FrostShare{

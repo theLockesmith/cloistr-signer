@@ -71,22 +71,11 @@ func TestKeyGenerator_ImportShare(t *testing.T) {
 		}
 	})
 
-	t.Run("import local share with nil encryptor", func(t *testing.T) {
-		// Create key generator with nil encryptor
+	t.Run("import local share with nil encryptor is refused", func(t *testing.T) {
 		kgNil := NewKeyGenerator(nil)
-
-		// Use the same share data from the original result
-		importedShare, err := kgNil.ImportShare(result.FrostKey.ID, 1, result.SecretData[0], true)
-		if err != nil {
-			t.Fatalf("ImportShare with nil encryptor error: %v", err)
-		}
-
-		if !importedShare.IsLocal {
-			t.Error("IsLocal should be true")
-		}
-		// With nil encryptor, EncryptedShare should contain the raw data
-		if len(importedShare.EncryptedShare) == 0 {
-			t.Error("EncryptedShare should not be empty")
+		share, err := kgNil.ImportShare(result.FrostKey.ID, 1, result.SecretData[0], true)
+		if err == nil {
+			t.Fatalf("ImportShare with nil encryptor succeeded (share stored unencrypted: %d bytes)", len(share.EncryptedShare))
 		}
 	})
 }
@@ -464,28 +453,11 @@ func TestKeyGenerator_GenerateKey_InvalidConfig(t *testing.T) {
 }
 
 func TestKeyGenerator_GenerateKey_NilEncryptor(t *testing.T) {
-	// Test with nil encryptor - should work but store unencrypted
+	// No encryptor means no way to protect the shares: refuse, never store plaintext.
 	kg := NewKeyGenerator(nil)
-
-	config := &KeyGenConfig{
-		Threshold:   2,
-		TotalShares: 3,
-	}
-
-	result, err := kg.GenerateKey(config)
-	if err != nil {
-		t.Fatalf("GenerateKey with nil encryptor failed: %v", err)
-	}
-
-	if len(result.Shares) != 3 {
-		t.Errorf("expected 3 shares, got %d", len(result.Shares))
-	}
-
-	// Verify shares were stored (unencrypted)
-	for i, share := range result.Shares {
-		if len(share.EncryptedShare) == 0 {
-			t.Errorf("share %d has empty data", i)
-		}
+	result, err := kg.GenerateKey(&KeyGenConfig{Threshold: 2, TotalShares: 3})
+	if err == nil {
+		t.Fatalf("GenerateKey with nil encryptor succeeded with %d plaintext shares", len(result.Shares))
 	}
 }
 
