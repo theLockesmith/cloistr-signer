@@ -2,6 +2,7 @@ package nostr
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ type KeyRelayManager struct {
 	clients           map[string]*KeyRelayClient // pubkey -> client
 	globalRelays      []string                   // fallback relays if key has none configured
 	publicURLMappings map[string]string          // internal URL -> public URL for NIP-42 auth
+	dialer            *relayDialer               // paced dials shared by all keys
 }
 
 // KeyRelayClient is a relay client dedicated to a specific signing key
@@ -29,7 +31,11 @@ type KeyRelayClient struct {
 	relayURLs         []string
 	relays            map[string]*nostr.Relay
 	publicURLMappings map[string]string // internal URL -> public URL for NIP-42 auth
+	dialer            *relayDialer
 	mu                sync.RWMutex
+	closed            bool          // set by Disconnect; late dials are closed, not stored
+	ready             chan struct{} // closed when the initial Connect has finished
+	readyOnce         sync.Once
 }
 
 // NewKeyRelayManager creates a new manager for per-key relay connections.
@@ -39,11 +45,17 @@ func NewKeyRelayManager(globalRelays []string, publicURLMappings map[string]stri
 		clients:           make(map[string]*KeyRelayClient),
 		globalRelays:      globalRelays,
 		publicURLMappings: publicURLMappings,
+		dialer:            newRelayDialer(),
 	}
 }
 
 // GetClient returns a relay client for the given key, creating one if needed.
 // relayURLs are the key-specific relays; if empty, global relays are used.
+//
+// It never waits for a relay handshake: a new client connects in the
+// background (paced, see relayDialer) and the manager-wide lock is held only
+// to look up or insert the client. Callers that need the initial connections
+// wait with WaitReady; a publish dials on demand if its relay is not up yet.
 func (m *KeyRelayManager) GetClient(ctx context.Context, pubkey, privateKey string, relayURLs []string) *KeyRelayClient {
 	m.mu.RLock()
 	client, exists := m.clients[pubkey]
@@ -87,13 +99,13 @@ func (m *KeyRelayManager) GetClient(ctx context.Context, pubkey, privateKey stri
 		relayURLs:         urls,
 		relays:            make(map[string]*nostr.Relay),
 		publicURLMappings: m.publicURLMappings,
+		dialer:            m.dialer,
+		ready:             make(chan struct{}),
 	}
-
-	// Connect to relays
-	client.Connect(ctx)
-
 	m.clients[pubkey] = client
 	slog.Info("created per-key relay client", "pubkey", pubkey[:16]+"...", "relays", len(urls))
+
+	go client.Connect(ctx)
 
 	return client
 }
@@ -110,23 +122,68 @@ func (m *KeyRelayManager) RemoveClient(pubkey string) {
 	}
 }
 
-// Connect establishes connections to all configured relays for this key
+// Connect establishes connections to all configured relays for this key. The
+// dials happen without holding c.mu, so a publish for this key is never stuck
+// behind a paced warm-up dial; it dials on demand instead.
 func (c *KeyRelayClient) Connect(ctx context.Context) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	defer c.markReady()
 	for _, url := range c.relayURLs {
-		relay, err := nostr.RelayConnect(ctx, url)
+		c.mu.RLock()
+		_, have := c.relays[url]
+		c.mu.RUnlock()
+		if have {
+			continue
+		}
+		relay, err := c.dialer.dial(ctx, url)
 		if err != nil {
 			slog.Warn("failed to connect per-key relay", "pubkey", c.pubkey[:16]+"...", "url", url, "error", err)
 			continue
 		}
-		c.relays[url] = relay
+		c.storeRelay(url, relay)
 		slog.Debug("per-key relay connected", "pubkey", c.pubkey[:16]+"...", "url", url)
 		// Don't proactively auth - will auth reactively when publish fails with auth-required
 	}
 
+	c.mu.RLock()
 	metrics.SetRelayConnections(len(c.relays))
+	c.mu.RUnlock()
+}
+
+// storeRelay records a freshly dialed connection and returns the one to use.
+// If another dial for the same URL won the race, or the client was
+// disconnected meanwhile, the new connection is closed.
+func (c *KeyRelayClient) storeRelay(url string, relay *nostr.Relay) *nostr.Relay {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		relay.Close()
+		return nil
+	}
+	if existing, ok := c.relays[url]; ok && existing != relay {
+		relay.Close()
+		return existing
+	}
+	c.relays[url] = relay
+	return relay
+}
+
+func (c *KeyRelayClient) markReady() {
+	if c.ready == nil {
+		return
+	}
+	c.readyOnce.Do(func() { close(c.ready) })
+}
+
+// WaitReady blocks until the client's initial Connect has finished (each
+// relay connected or given up on) or ctx is done.
+func (c *KeyRelayClient) WaitReady(ctx context.Context) {
+	if c.ready == nil {
+		return
+	}
+	select {
+	case <-c.ready:
+	case <-ctx.Done():
+	}
 }
 
 // Disconnect closes all relay connections for this key
@@ -134,6 +191,7 @@ func (c *KeyRelayClient) Disconnect() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.closed = true
 	for url, relay := range c.relays {
 		relay.Close()
 		slog.Debug("per-key relay disconnected", "pubkey", c.pubkey[:16]+"...", "url", url)
@@ -186,17 +244,18 @@ func (c *KeyRelayClient) PublishToRelay(ctx context.Context, relayURL string, ev
 	relay, exists := c.relays[relayURL]
 	c.mu.RUnlock()
 
+	// A publish delivers a response: its dials go ahead of warm-up dials.
+	ctx = WithUrgentDial(ctx)
+
 	if !exists {
 		// Try to connect to this relay on-demand
-		c.mu.Lock()
-		var err error
-		relay, err = nostr.RelayConnect(ctx, relayURL)
+		dialed, err := c.dialer.dial(ctx, relayURL)
 		if err != nil {
-			c.mu.Unlock()
 			return err
 		}
-		c.relays[relayURL] = relay
-		c.mu.Unlock()
+		if relay = c.storeRelay(relayURL, dialed); relay == nil {
+			return fmt.Errorf("relay client for %s... was closed", c.pubkey[:16])
+		}
 		// Don't proactively auth - publishWithRetry handles auth-required errors
 	}
 
@@ -255,16 +314,16 @@ func (c *KeyRelayClient) publishWithRetry(ctx context.Context, relay *nostr.Rela
 		if isConnectionError(err) {
 			slog.Info("connection error detected, reconnecting", "url", url)
 			c.mu.Lock()
-			delete(c.relays, url) // Remove stale relay
-			newRelay, connectErr := nostr.RelayConnect(ctx, url)
+			if c.relays[url] == currentRelay {
+				delete(c.relays, url) // Remove stale relay
+			}
+			c.mu.Unlock()
+			newRelay, connectErr := c.dialer.dial(ctx, url)
 			if connectErr != nil {
-				c.mu.Unlock()
 				slog.Warn("failed to reconnect to relay", "url", url, "error", connectErr)
 				// Continue with backoff, maybe next attempt will succeed
-			} else {
-				c.relays[url] = newRelay
-				c.mu.Unlock()
-				currentRelay = newRelay
+			} else if stored := c.storeRelay(url, newRelay); stored != nil {
+				currentRelay = stored
 				// Don't proactively auth - if auth is needed, publish will fail
 				// with auth-required and we'll handle it below
 				continue
@@ -510,15 +569,15 @@ func (c *KeyRelayClient) reconnectAndSubscribe(ctx context.Context, filters nost
 		}
 
 		// Reconnect
-		relay, err := nostr.RelayConnect(ctx, url)
+		dialed, err := c.dialer.dial(ctx, url)
 		if err != nil {
 			slog.Debug("reconnect failed", "pubkey", c.pubkey[:16]+"...", "url", url, "error", err)
 			continue
 		}
-
-		c.mu.Lock()
-		c.relays[url] = relay
-		c.mu.Unlock()
+		relay := c.storeRelay(url, dialed)
+		if relay == nil {
+			return // client disconnected
+		}
 
 		slog.Info("reconnected relay", "pubkey", c.pubkey[:16]+"...", "url", url)
 
