@@ -158,7 +158,7 @@ func (h *Handler) decryptOwnedKey(ctx context.Context, user *storage.User, passw
 		if err != nil {
 			return "", err
 		}
-		p, ok := decryptAndVerifyVaultKey(ctx, crypto.NewVaultEncryptor(h.vaultClient, user.ID, va.Token), key)
+		p, ok := h.openVaultKey(ctx, crypto.NewVaultEncryptor(h.vaultClient, user.ID, va.Token), key)
 		if !ok {
 			return "", errors.New("vault decryption failed")
 		}
