@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -46,6 +47,9 @@ type localDKGState struct {
 
 // NewDistributedDKG creates a new distributed DKG coordinator
 func NewDistributedDKG(storage FrostStorage, encryptor Encryptor, nostrClient *nostr.Client, privateKey string) (*DistributedDKG, error) {
+	if encryptor == nil {
+		return nil, errors.New("no encryptor: distributed DKG would have no way to protect its share")
+	}
 	pubkey, err := getPublicKeyFromPrivate(privateKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to derive pubkey: %w", err)
@@ -667,6 +671,12 @@ func (d *DistributedDKG) checkRound2Complete(ctx context.Context, sessionID stri
 
 // finalizeDKG completes the DKG and stores the resulting key share
 func (d *DistributedDKG) finalizeDKG(ctx context.Context, sessionID string, myShare *ecc.Scalar, groupPubKey *ecc.Element) {
+	// Checked before anything is written: refusing after CreateFrostKey left a
+	// key row with no share.
+	if d.encryptor == nil {
+		slog.Error("no encryptor: refusing to finalize DKG (nothing stored)", "session", sessionID)
+		return
+	}
 	d.mu.RLock()
 	state, exists := d.sessions[sessionID]
 	d.mu.RUnlock()
