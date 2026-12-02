@@ -48,7 +48,8 @@ test:unit:
         POSTGRES_DB: signer_test
         POSTGRES_PASSWORD: signer-ci
   variables:
-    GO_TEST_PACKAGES: "./internal/..."
+    # ./cmd/... too: the startup identity/encryption-key tests live in cmd/signer.
+    GO_TEST_PACKAGES: "./internal/... ./cmd/..."
     TEST_DATABASE_URL: "postgres://postgres:signer-ci@postgres:5432/signer_test?sslmode=disable"
 
 # UI unit tests (vitest, node environment — no browser required).
