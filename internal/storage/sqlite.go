@@ -3509,8 +3509,9 @@ func (ss *SQLiteStorage) CleanExpiredLightningChallenges(ctx context.Context) er
 }
 
 // CompleteFrostMigration: see the Storage interface. The key row is updated
-// first, conditionally on key_type = local, which also takes its row lock, so
-// two migrations of one key serialize here and the second finds 0 rows.
+// first, conditionally on key_type = local. SQLite has no row locks: under WAL
+// the first write in a transaction takes the database-wide write lock, so two
+// migrations of one key serialize there and the second finds 0 rows.
 func (ss *SQLiteStorage) CompleteFrostMigration(ctx context.Context, share *FrostUserShare) error {
 	now := time.Now()
 	if share.CreatedAt.IsZero() {

@@ -136,17 +136,12 @@ func (v *VaultEncryptor) DecryptBytes(ciphertext []byte) ([]byte, error) {
 // DecryptBytesWithContext decrypts raw bytes with a context.
 func (v *VaultEncryptor) DecryptBytesWithContext(ctx context.Context, ciphertext []byte) ([]byte, error) {
 	keyName := vault.UserTransitKeyName(v.userID)
-	b64Plaintext, err := v.client.TransitDecryptWithToken(ctx, v.token, keyName, string(ciphertext))
+	// Decoded straight to bytes, so the plaintext is never held in a Go
+	// string and the caller can zero what it gets back.
+	plaintext, err := v.client.TransitDecryptBytesWithToken(ctx, v.token, keyName, string(ciphertext))
 	if err != nil {
 		return nil, fmt.Errorf("vault decrypt failed: %w", err)
 	}
-
-	// Vault transit returns base64-encoded plaintext
-	plaintext, err := base64.StdEncoding.DecodeString(b64Plaintext)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode plaintext: %w", err)
-	}
-
 	return plaintext, nil
 }
 
