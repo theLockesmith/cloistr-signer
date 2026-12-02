@@ -3665,7 +3665,7 @@ func (h *Handler) ensureNostrConnectKeyLoaded(ctx context.Context, sessionID, us
 		return false
 	}
 	vaultEncryptor := crypto.NewVaultEncryptor(h.vaultClient, userID, session.VaultToken)
-	privateKey, ok := decryptAndVerifyVaultKey(ctx, vaultEncryptor, key)
+	privateKey, ok := h.openVaultKey(ctx, vaultEncryptor, key)
 	if !ok {
 		slog.Warn("on-demand key load: decrypt failed", "user_id", userID, "pubkey", key.Pubkey[:16]+"...")
 		return false
@@ -4019,7 +4019,7 @@ func (h *Handler) loadUserVaultKeys(ctx context.Context, userID, vaultToken stri
 			continue
 		}
 
-		privateKey, ok := decryptAndVerifyVaultKey(ctx, vaultEncryptor, key)
+		privateKey, ok := h.openVaultKey(ctx, vaultEncryptor, key)
 		if !ok {
 			continue
 		}
@@ -4227,7 +4227,7 @@ func (h *Handler) loadUserVaultKeysCount(ctx context.Context, userID, vaultToken
 		if !crypto.IsVaultEncrypted(key.EncryptedNsec) {
 			continue
 		}
-		privateKey, ok := decryptAndVerifyVaultKey(ctx, vaultEncryptor, key)
+		privateKey, ok := h.openVaultKey(ctx, vaultEncryptor, key)
 		if !ok {
 			continue
 		}
@@ -4253,11 +4253,66 @@ func (h *Handler) loadUserVaultKeysCount(ctx context.Context, userID, vaultToken
 // fall back to reading Vault's plaintext field directly. Returns
 // (privateKeyHex, true) on success.
 func decryptAndVerifyVaultKey(ctx context.Context, enc *crypto.VaultEncryptor, key *storage.Key) (string, bool) {
+	privateKey, _, ok := decryptVaultKey(ctx, enc, key)
+	return privateKey, ok
+}
+
+// openVaultKey is decryptAndVerifyVaultKey for callers that hold the Handler:
+// a key that opens only through the legacy raw-plaintext path is re-wrapped
+// into the current format on the way (see rewrapLegacyVaultKey).
+func (h *Handler) openVaultKey(ctx context.Context, enc *crypto.VaultEncryptor, key *storage.Key) (string, bool) {
+	privateKey, legacy, ok := decryptVaultKey(ctx, enc, key)
+	if ok && legacy {
+		h.rewrapLegacyVaultKey(ctx, enc, key, privateKey)
+	}
+	return privateKey, ok
+}
+
+// rewrapLegacyVaultKey re-encrypts a legacy raw-plaintext Vault key in the
+// current (base64-wrapped) format. The new ciphertext must decrypt through the
+// standard path to a key that derives the stored pubkey BEFORE anything is
+// written; otherwise the row is left as it is. The write is a compare-and-swap
+// on the old ciphertext that keeps it as the previous ciphertext, so a failed
+// or raced re-wrap never costs the only readable copy. Failures are logged and
+// never stop the key from loading.
+func (h *Handler) rewrapLegacyVaultKey(ctx context.Context, enc *crypto.VaultEncryptor, key *storage.Key, privateKey string) {
+	short := key.Pubkey[:16] + "..."
+	newCT, err := enc.EncryptWithContext(ctx, privateKey)
+	if err != nil {
+		slog.Warn("legacy vault key: re-wrap skipped, encrypt failed; row left as is",
+			"key_id", key.ID, "pubkey", short, "error", err)
+		return
+	}
+	back, derr := enc.DecryptWithContext(ctx, newCT)
+	derived := ""
+	if derr == nil {
+		derived, _ = nostr.GetPublicKey(back)
+	}
+	if derr != nil || derived != key.Pubkey {
+		slog.Error("legacy vault key: re-wrap skipped, new ciphertext did not round-trip to this key; row left as is",
+			"key_id", key.ID, "pubkey", short, "decrypt_error", derr)
+		return
+	}
+	if err := h.storage.RewrapKeyCiphertext(ctx, key.ID, key.EncryptedNsec, newCT, "vault"); err != nil {
+		if errors.Is(err, storage.ErrCiphertextChanged) {
+			slog.Info("legacy vault key: already re-wrapped elsewhere", "key_id", key.ID, "pubkey", short)
+			return
+		}
+		slog.Warn("legacy vault key: re-wrap not stored; row left as is",
+			"key_id", key.ID, "pubkey", short, "error", err)
+		return
+	}
+	slog.Info("legacy vault key re-wrapped to the current format", "key_id", key.ID, "pubkey", short)
+}
+
+// decryptVaultKey is decryptAndVerifyVaultKey that also reports whether the
+// key opened only through the legacy raw-plaintext path.
+func decryptVaultKey(ctx context.Context, enc *crypto.VaultEncryptor, key *storage.Key) (privateKeyHex string, legacy bool, ok bool) {
 	// Standard path: Vault plaintext is base64-encoded.
 	privateKey, err := enc.DecryptWithContext(ctx, key.EncryptedNsec)
 	if err == nil {
 		if derived, derr := nostr.GetPublicKey(privateKey); derr == nil && derived == key.Pubkey {
-			return privateKey, true
+			return privateKey, false, true
 		}
 	}
 
@@ -4267,12 +4322,12 @@ func decryptAndVerifyVaultKey(ctx context.Context, enc *crypto.VaultEncryptor, k
 	if rerr != nil {
 		slog.Error("failed to decrypt vault key (raw fallback also failed)",
 			"pubkey", key.Pubkey[:16]+"...", "primary_error", err, "raw_error", rerr)
-		return "", false
+		return "", false, false
 	}
 	if derived, derr := nostr.GetPublicKey(rawPrivateKey); derr == nil && derived == key.Pubkey {
 		slog.Warn("recovered vault key via legacy raw-plaintext path (cmd/migrate format)",
-			"pubkey", key.Pubkey[:16]+"...")
-		return rawPrivateKey, true
+			"key_id", key.ID, "pubkey", key.Pubkey[:16]+"...")
+		return rawPrivateKey, true, true
 	}
 
 	slog.Error("decrypted vault key does not derive expected pubkey",
@@ -4281,7 +4336,7 @@ func decryptAndVerifyVaultKey(ctx context.Context, enc *crypto.VaultEncryptor, k
 		"raw_privkey_len", len(rawPrivateKey),
 		"std_err", err,
 	)
-	return "", false
+	return "", false, false
 }
 
 // safeShortPrefix returns the first 16 chars of s, or "<empty>" / "<short:N>"
