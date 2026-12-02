@@ -535,9 +535,16 @@ func (c *Client) TransitDecrypt(ctx context.Context, keyName, ciphertext string)
 // error message, so an oversized body is neither held in memory nor logged.
 const maxVaultErrorBody = 4096
 
+// maxVaultErrorDrain bounds how much of an error body beyond the kept part is
+// read and discarded so the connection stays reusable.
+const maxVaultErrorDrain = 64 << 10
+
 // readVaultErrorBody reads at most maxVaultErrorBody bytes of an error body.
 func readVaultErrorBody(body io.Reader) []byte {
 	b, _ := io.ReadAll(io.LimitReader(body, maxVaultErrorBody))
+	// Drain a bounded remainder so the keep-alive connection can be reused;
+	// a body larger than this is abandoned and the connection closed.
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxVaultErrorDrain))
 	return b
 }
 
@@ -970,7 +977,7 @@ func (c *Client) EnsureUserpassPeriodic(ctx context.Context, username string) (b
 	defer wresp.Body.Close()
 
 	if wresp.StatusCode != http.StatusOK && wresp.StatusCode != http.StatusNoContent {
-		bodyBytes, _ := io.ReadAll(wresp.Body)
+		bodyBytes := readVaultErrorBody(wresp.Body)
 		return false, fmt.Errorf("vault error (status %d): %s", wresp.StatusCode, string(bodyBytes))
 	}
 
