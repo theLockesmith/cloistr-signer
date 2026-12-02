@@ -365,3 +365,31 @@ func TestRewrapPassphraseKeys_FreshUserSaltAndDropsOldCopies(t *testing.T) {
 		})
 	}
 }
+
+// Export reads the stored ciphertext, so it needs the same fallback as login:
+// a key that signs because its retained copy decrypts must also export.
+func TestDecryptOwnedKey_FallsBackToRetainedCiphertext(t *testing.T) {
+	for _, b := range pbk2Backends {
+		t.Run(b.name, func(t *testing.T) {
+			h, store, owner := b.setup(t)
+			ctx := context.Background()
+			keys := seedKeys(t, store, owner, 1, wrapV1(t, pbk2Pass))
+			good, _, _ := storedState(t, store, keys)
+			garbage := crypto.PassphrasePrefixV2 + "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+			if err := store.RewrapKeyCiphertext(ctx, keys[0].id, good[keys[0].id], garbage, string(crypto.EncryptionMethodPassphrase)); err != nil {
+				t.Fatal(err)
+			}
+			k, err := store.GetKey(ctx, keys[0].id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			priv, err := h.decryptOwnedKey(ctx, &storage.User{ID: owner}, pbk2Pass, k)
+			if err != nil || priv != keys[0].priv {
+				t.Fatalf("export of a key readable only from its retained copy failed: %v", err)
+			}
+			if _, err := h.decryptOwnedKey(ctx, &storage.User{ID: owner}, "wrong", k); err == nil {
+				t.Fatal("a wrong password exported the key through the retained copy")
+			}
+		})
+	}
+}
