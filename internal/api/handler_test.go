@@ -2569,3 +2569,17 @@ func TestHandleCreateKey_NoEncryptorRefusesPlaintext(t *testing.T) {
 		t.Fatalf("%d key(s) stored with no encryptor", len(keys))
 	}
 }
+
+// Low (review of !261): with no passphrase and no encryptor the initial key
+// must be refused, not stored as the raw private key.
+func TestCreateInitialSigningKey_NoPassphraseNoEncryptorRefuses(t *testing.T) {
+	h, store := testHandler(t)
+	h.encryptor = nil
+	if _, err := h.createInitialSigningKey(context.Background(), testUserID, "initial", "", ""); err == nil {
+		t.Fatal("initial key created with no passphrase and no encryptor")
+	}
+	keys, _ := store.ListKeys(context.Background(), testUserID)
+	if len(keys) != 0 {
+		t.Fatalf("%d key(s) stored", len(keys))
+	}
+}

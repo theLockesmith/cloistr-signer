@@ -2390,6 +2390,9 @@ func (h *Handler) createInitialSigningKey(ctx context.Context, ownerID, name, im
 			return nil, fmt.Errorf("failed to encrypt key: %w", err)
 		}
 		encryptedKey = enc
+	default:
+		// Never store the raw private key.
+		return nil, errors.New("no passphrase and no encryptor: refusing to store the initial key unencrypted")
 	}
 
 	key := &storage.Key{

@@ -3066,3 +3066,61 @@ func TestDistributedDKG_FinalizeDKG(t *testing.T) {
 		}
 	})
 }
+
+// Low (review of !261): with no encryptor, finalize must refuse BEFORE it
+// writes the FrostKey row, not after (which left an orphan key with no share).
+func TestDistributedDKG_FinalizeWithoutEncryptorWritesNothing(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStorage()
+	privateKey := nostr.GeneratePrivateKey()
+	myPubkey, _ := nostr.GetPublicKey(privateKey)
+	otherPubkey, _ := nostr.GetPublicKey(nostr.GeneratePrivateKey())
+	dkg := &DistributedDKG{
+		storage:     store,
+		nostrClient: newMockNostrClientDKG(),
+		privateKey:  privateKey,
+		pubkey:      myPubkey,
+		sessions:    make(map[string]*localDKGState),
+	}
+
+	sessionID := generateID()
+	group := DefaultCiphersuite.Group()
+	poly1, commit1 := make([]*ecc.Scalar, 2), make([]*ecc.Element, 2)
+	poly2, commit2 := make([]*ecc.Scalar, 2), make([]*ecc.Element, 2)
+	for i := 0; i < 2; i++ {
+		poly1[i] = group.NewScalar().Random()
+		commit1[i] = group.Base().Multiply(poly1[i])
+		poly2[i] = group.NewScalar().Random()
+		commit2[i] = group.Base().Multiply(poly2[i])
+	}
+	myShare := evaluatePolynomial(poly1, 1, group).Add(evaluatePolynomial(poly2, 1, group))
+	groupPubKey := commit1[0].Add(commit2[0])
+	dkg.sessions[sessionID] = &localDKGState{
+		Session: &DKGSession{
+			ID: sessionID, Initiator: myPubkey, Participants: []string{myPubkey, otherPubkey},
+			Threshold: 2, TotalShares: 2, Status: DKGStatusRound2, Round: 2, StartedAt: time.Now(),
+		},
+		MyIndex:         1,
+		Polynomial:      poly1,
+		Commitment:      commit1,
+		ReceivedCommits: map[int][]*ecc.Element{1: commit1, 2: commit2},
+		ReceivedShares:  make(map[int]*ecc.Scalar),
+		Accepted:        make(map[string]bool),
+		Verified:        make(map[int]bool),
+	}
+
+	dkg.finalizeDKG(ctx, sessionID, myShare, groupPubKey)
+
+	if len(store.frostKeys) != 0 {
+		t.Fatalf("%d FrostKey row(s) written with no encryptor", len(store.frostKeys))
+	}
+	if len(store.frostShares) != 0 {
+		t.Fatalf("%d share(s) written with no encryptor", len(store.frostShares))
+	}
+}
+
+func TestNewDistributedDKG_RefusesNilEncryptor(t *testing.T) {
+	if _, err := NewDistributedDKG(newTestStorage(), nil, nil, nostr.GeneratePrivateKey()); err == nil {
+		t.Fatal("NewDistributedDKG accepted a nil encryptor")
+	}
+}
