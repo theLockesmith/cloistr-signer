@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -18,6 +19,8 @@ import (
 // never anything that mentions production, because these tests truncate.
 var testDB = regexp.MustCompile(`^signer_test(?:_([a-z0-9]+))?$`)
 
+const ownDB = "signer_test_reencrypt"
+
 func openDB(t *testing.T) *sql.DB {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
@@ -27,18 +30,40 @@ func openDB(t *testing.T) *sql.DB {
 		}
 		t.Skip("TEST_DATABASE_URL not set")
 	}
-	db, err := sql.Open("postgres", dsn)
+	admin, err := sql.Open("postgres", dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { db.Close() })
+	defer admin.Close()
 	var name string
-	if err := db.QueryRow(`SELECT current_database()`).Scan(&name); err != nil {
+	if err := admin.QueryRow(`SELECT current_database()`).Scan(&name); err != nil {
 		t.Fatal(err)
 	}
 	if m := testDB.FindStringSubmatch(name); m == nil || strings.Contains(m[1], "prod") {
 		t.Fatalf("refusing to run against database %q", name)
 	}
+	// Own database: CI runs packages in parallel, and the storage tests
+	// truncate every signer_ table of the shared one.
+	var exists bool
+	if err := admin.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = $1)`, ownDB).Scan(&exists); err != nil {
+		t.Fatal(err)
+	}
+	if !exists {
+		if _, err := admin.Exec(`CREATE DATABASE ` + ownDB); err != nil {
+			t.Fatalf("create %s: %v", ownDB, err)
+		}
+	}
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/" + ownDB
+	dsn = u.String()
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
 	// Creates and migrates the schema.
 	ps, err := storage.NewPostgresStorage(dsn)
 	if err != nil {
