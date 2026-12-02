@@ -22,6 +22,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/frost"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/logintime"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/ratelimit"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/signer"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
@@ -2612,33 +2613,50 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Times each step and writes the sign-in's log line on the way out (after
+	// the deferred attempt.End below, so the guard's refund write is counted).
+	lt := logintime.Start()
+	defer lt.Finish()
+
 	if h.authConfig.JWTSecret == "" {
+		lt.Fail("not_configured")
 		h.errorResponse(w, http.StatusServiceUnavailable, "authentication not configured")
 		return
 	}
 
 	var req LoginRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		lt.Fail("bad_request")
 		h.errorResponse(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	if !validStayChoice(req.StaySignedIn) {
+		lt.Fail("bad_request")
 		h.errorResponse(w, http.StatusBadRequest, "stay_signed_in must be session, 1d, 30d or until_signout")
 		return
 	}
 
 	guard := h.authGuard()
+	lt.Step("decode")
 	attempt, ok := guard.Begin(r, req.Username)
+	lt.Step("guard")
 	if !ok {
+		lt.Fail("rate_limited")
 		h.errorResponse(w, http.StatusTooManyRequests, "too many attempts; try again later")
 		return
 	}
-	defer attempt.End(r.Context())
+	defer func() {
+		lt.Step("handler")
+		attempt.End(r.Context())
+		lt.Step("guard_end")
+	}()
 
 	// Get user
 	user, err := h.storage.GetUserByUsername(r.Context(), req.Username)
+	lt.Step("user_lookup")
 	if err != nil {
 		// Don't reveal whether user exists
+		lt.Fail("unknown_user")
 		attempt.Fail(r.Context(), nil, "unknown user")
 		h.errorResponse(w, http.StatusUnauthorized, "invalid credentials")
 		return
@@ -2646,12 +2664,16 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 
 	// Check if account is locked
 	if user.LockedUntil != nil && time.Now().Before(*user.LockedUntil) {
+		lt.Fail("locked")
 		h.errorResponse(w, http.StatusForbidden, "account locked")
 		return
 	}
 
 	// Verify password
-	if !auth.VerifyPassword(req.Password, user.PasswordHash) {
+	passwordOK := auth.VerifyPassword(req.Password, user.PasswordHash)
+	lt.Step("bcrypt")
+	if !passwordOK {
+		lt.Fail("password")
 		attempt.Fail(r.Context(), user, "password")
 		h.errorResponse(w, http.StatusUnauthorized, "invalid credentials")
 		return
@@ -2661,12 +2683,16 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 	if user.MFAEnabled {
 		if req.MFACode == "" {
 			// Return indication that MFA is required
+			lt.Fail("mfa_required")
 			h.jsonResponse(w, http.StatusOK, LoginResponse{MFARequired: true})
 			return
 		}
 
 		// A valid TOTP code, or a backup code (consumed on use).
-		if !guard.CheckMFA(r.Context(), user, req.MFACode) {
+		mfaOK := guard.CheckMFA(r.Context(), user, req.MFACode)
+		lt.Step("mfa")
+		if !mfaOK {
+			lt.Fail("mfa")
 			attempt.Fail(r.Context(), user, "mfa")
 			h.errorResponse(w, http.StatusUnauthorized, "invalid MFA code")
 			return
@@ -2701,6 +2727,8 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		h.reconcilePlatformIdentity(ctx, &reconcileUser)
 	}()
 
+	lt.Step("async_bookkeeping")
+
 	// Generate session ID first (needed for JWT)
 	sessionID, _ := auth.GenerateSessionID()
 
@@ -2715,6 +2743,7 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		token, expiresAt, err = auth.GenerateJWTWithSessionUntil(h.authConfig, user.ID, user.Username, sessionID, stay.expiresAt)
 	}
 	if err != nil {
+		lt.Fail("token_error")
 		h.errorResponse(w, http.StatusInternalServerError, "failed to generate token")
 		return
 	}
@@ -2743,6 +2772,7 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:  time.Now(),
 	}
 	h.storage.CreateUserSession(r.Context(), session)
+	lt.Step("session_create")
 
 	// Kick off Vault userpass auth in the background. Uses context.Background()
 	// (not r.Context()) because r.Context() is cancelled when the response is
@@ -2810,7 +2840,8 @@ func (h *Handler) handleUserLogin(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	slog.Info("user logged in", "username", req.Username, "user_id", user.ID)
+	// Logged by lt.Finish once the response is written, with duration_ms.
+	lt.Succeed("username", req.Username, "user_id", user.ID)
 
 	// Set parent-domain session cookie so other *.cloistr.xyz subdomains share
 	// the auth session (cross-subdomain SSO, unified-auth-design §5).
