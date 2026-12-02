@@ -152,6 +152,8 @@ func main() {
 		keysMigrated      int
 		keysAlreadyVault  int
 		keysSkippedNoData int
+		keysPassphrase    int
+		keysUnprefixed    int
 		errors            int
 	}
 
@@ -180,23 +182,21 @@ func main() {
 		stats.keysTotal += len(keys)
 
 		for _, key := range keys {
-			// Skip keys without encrypted data
-			if key.EncryptedNsec == "" {
+			switch classifyForVaultMigration(key.EncryptedNsec) {
+			case nsecEmpty:
 				slog.Debug("skipping key with no encrypted data", "key_id", key.ID)
 				stats.keysSkippedNoData++
 				continue
-			}
-
-			// Check if already Vault-encrypted
-			if crypto.IsVaultEncrypted(key.EncryptedNsec) {
+			case nsecVault:
 				slog.Debug("key already vault-encrypted", "key_id", key.ID)
 				stats.keysAlreadyVault++
 				continue
-			}
-
-			// Check if locally encrypted
-			if !crypto.IsEncrypted(key.EncryptedNsec) {
-				slog.Warn("key has unknown encryption format, skipping", "key_id", key.ID)
+			case nsecPassphrase:
+				stats.keysPassphrase++
+				continue
+			case nsecUnprefixed:
+				slog.Error("key has no encryption prefix (plaintext or unknown format); refused", "key_id", key.ID)
+				stats.keysUnprefixed++
 				continue
 			}
 
@@ -256,17 +256,47 @@ func main() {
 	fmt.Printf("Keys migrated:          %d\n", stats.keysMigrated)
 	fmt.Printf("Already Vault-encrypted: %d\n", stats.keysAlreadyVault)
 	fmt.Printf("Skipped (no data):      %d\n", stats.keysSkippedNoData)
+	fmt.Printf("Skipped (passphrase):   %d\n", stats.keysPassphrase)
+	fmt.Printf("REFUSED (no prefix):    %d\n", stats.keysUnprefixed)
 	fmt.Printf("Errors:                 %d\n", stats.errors)
 	if *dryRun {
 		fmt.Println("\n(Dry run - no changes made)")
 	}
 
-	if stats.errors > 0 {
+	if stats.errors > 0 || stats.keysUnprefixed > 0 {
 		os.Exit(1)
 	}
 }
 
 // ensureUserVaultResources creates Vault transit key, policy, and userpass account for user if they don't exist
+type nsecFormat int
+
+const (
+	nsecEmpty      nsecFormat = iota
+	nsecVault                 // already Vault transit
+	nsecPassphrase            // user-held passphrase wrap: never migrated here
+	nsecLocal                 // "enc:" under ENCRYPTION_KEY: migrated
+	nsecUnprefixed            // plaintext or unknown: refused and flagged
+)
+
+// classifyForVaultMigration decides what the Vault migration does with a
+// stored nsec. Only "enc:" values are migrated; an unprefixed value is never
+// treated as a key.
+func classifyForVaultMigration(nsec string) nsecFormat {
+	switch {
+	case nsec == "":
+		return nsecEmpty
+	case crypto.IsVaultEncrypted(nsec):
+		return nsecVault
+	case crypto.IsPassphraseEncrypted(nsec):
+		return nsecPassphrase
+	case crypto.IsEncrypted(nsec):
+		return nsecLocal
+	default:
+		return nsecUnprefixed
+	}
+}
+
 func ensureUserVaultResources(ctx context.Context, client *vault.Client, userID string) error {
 	// Create transit key (idempotent)
 	keyName := vault.UserTransitKeyName(userID)
