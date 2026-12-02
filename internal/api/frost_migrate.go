@@ -25,9 +25,11 @@
 package api
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -113,21 +115,30 @@ func (h *Handler) handleFrostMigratePathA(w http.ResponseWriter, r *http.Request
 		h.errorResponse(w, http.StatusInternalServerError, "failed to decrypt existing key")
 		return
 	}
-	nsecBytes, err := hex.DecodeString(strings.TrimSpace(string(nsecHex)))
-	if err != nil || len(nsecBytes) != 32 {
+	group := frost.DefaultCiphersuite.Group()
+
+	// Decode nsec into a scalar; nsecScalarFromHex zeroes the decrypted hex
+	// and the decoded bytes.
+	p, err := nsecScalarFromHex(group, nsecHex)
+	if errors.Is(err, errMalformedNsec) {
 		h.errorResponse(w, http.StatusInternalServerError, "existing key material is malformed")
 		return
 	}
-
-	group := frost.DefaultCiphersuite.Group()
-
-	// Decode nsec into a scalar.
-	p := group.NewScalar()
-	if err := p.Decode(nsecBytes); err != nil {
+	if err != nil {
 		slog.Error("migrate: nsec scalar decode failed", "error", err)
 		h.errorResponse(w, http.StatusInternalServerError, "failed to interpret existing key material")
 		return
 	}
+	// The full key and both shares exist as scalars until the handler returns
+	// (pUser is sent to the browser once). Zero them on the way out.
+	var pSigner, pUser *ecc.Scalar
+	defer func() {
+		for _, s := range []*ecc.Scalar{p, pSigner, pUser} {
+			if s != nil {
+				s.Zero()
+			}
+		}
+	}()
 
 	// Sanity check: derived pubkey matches the stored Key.Pubkey.
 	derivedPub := group.Base().Multiply(p)
@@ -150,13 +161,15 @@ func (h *Handler) handleFrostMigratePathA(w http.ResponseWriter, r *http.Request
 		h.errorResponse(w, http.StatusInternalServerError, "failed to sample randomness")
 		return
 	}
-	pSigner := group.NewScalar()
-	if err := pSigner.Decode(pSignerBytes[:]); err != nil {
+	pSigner = group.NewScalar()
+	err = pSigner.Decode(pSignerBytes[:])
+	wipeBytes(pSignerBytes[:])
+	if err != nil {
 		// Reject with clarity - astronomically unlikely (scalar out of range).
 		h.errorResponse(w, http.StatusInternalServerError, "sampled signer share out of range; retry")
 		return
 	}
-	pUser := p.Copy().Subtract(pSigner)
+	pUser = p.Copy().Subtract(pSigner)
 
 	// Verification shares (public).
 	signerVerification := group.Base().Multiply(pSigner)
@@ -200,41 +213,24 @@ func (h *Handler) handleFrostMigratePathA(w http.ResponseWriter, r *http.Request
 		EncryptedUserShareAtDkg:  encUserShare,
 		UserVerificationShareHex: userVerification.Hex(),
 	}
-	if err := h.storage.CreateFrostUserShare(ctx, shareRow); err != nil {
-		slog.Error("migrate: create frost share row failed", "error", err, "key_id", keyID)
-		h.errorResponse(w, http.StatusInternalServerError, "failed to persist FROST share")
-		return
-	}
-
-	// Flip Key.KeyType to frost-user, THEN wipe the old nsec ciphertext.
-	//
-	// The wipe goes through UpdateKeyEncryption: UpdateKey's SQL UPDATE never
-	// writes encrypted_nsec, so clearing it there left the full nsec in the
-	// row on Postgres while the key claimed to be frost-user. The order keeps
-	// the key usable on failure: the type flip is undone if the wipe fails,
-	// and the nsec is never wiped from a key still typed local.
-	origType := key.KeyType
-	key.KeyType = storage.KeyTypeFrostUser
-	if err := h.storage.UpdateKey(ctx, key); err != nil {
-		// Rollback the share row.
-		_ = h.storage.DeleteFrostUserShare(ctx, shareID)
-		slog.Error("migrate: update key failed; rolled back share row",
-			"error", err, "key_id", keyID)
-		h.errorResponse(w, http.StatusInternalServerError, "failed to update key")
-		return
-	}
-	if err := h.storage.UpdateKeyEncryption(ctx, key.ID, "", "vault"); err != nil {
-		key.KeyType = origType
-		if rbErr := h.storage.UpdateKey(ctx, key); rbErr != nil {
-			slog.Error("migrate: wiping nsec failed AND restoring the key type failed",
-				"error", err, "rollback_error", rbErr, "key_id", keyID)
+	// Store the share, flip the key to frost-user and wipe its nsec ciphertext
+	// in ONE transaction, only while the key is still local with no share.
+	// There is no half-done state to roll back or alert on: either the key is
+	// fully migrated or it is exactly as it was. A concurrent migration of the
+	// same key loses cleanly with ErrFrostMigrationConflict.
+	if err := h.storage.CompleteFrostMigration(ctx, shareRow); err != nil {
+		switch {
+		case errors.Is(err, storage.ErrFrostMigrationConflict):
+			h.errorResponse(w, http.StatusConflict, "key is already migrated to FROST or a migration is in progress")
+		case errors.Is(err, storage.ErrKeyNotFound):
+			h.errorResponse(w, http.StatusNotFound, "key not found")
+		default:
+			slog.Error("migrate: FROST migration not stored; key unchanged", "error", err, "key_id", keyID)
+			h.errorResponse(w, http.StatusInternalServerError, "failed to store FROST migration")
 		}
-		_ = h.storage.DeleteFrostUserShare(ctx, shareID)
-		slog.Error("migrate: wiping nsec failed; rolled back key type and share row",
-			"error", err, "key_id", keyID)
-		h.errorResponse(w, http.StatusInternalServerError, "failed to update key")
 		return
 	}
+	key.KeyType = storage.KeyTypeFrostUser
 	key.EncryptedNsec = ""
 	key.EncryptionMethod = "vault"
 
@@ -255,10 +251,34 @@ func (h *Handler) handleFrostMigratePathA(w http.ResponseWriter, r *http.Request
 		SignerVerificationShare:  hex.EncodeToString(signerVerification.Encode()),
 	})
 
-	// Ensure the plaintext scalar buffers don't linger. Go's GC will
-	// collect them but explicit zeroing gives us a slightly better
-	// posture (the scalar library holds internal buffers we can't
-	// touch, so this is best-effort).
-	_ = ecc.Group(0)
-	_ = json.RawMessage{}
+}
+
+var errMalformedNsec = errors.New("nsec is not 64 hex characters")
+
+// nsecScalarFromHex decodes a hex nsec into a scalar. It zeroes nsecHex and
+// the decoded bytes before returning, on success and on failure, and never
+// copies the secret into a Go string (strings cannot be wiped).
+func nsecScalarFromHex(group ecc.Group, nsecHex []byte) (*ecc.Scalar, error) {
+	defer wipeBytes(nsecHex)
+	trimmed := bytes.TrimSpace(nsecHex)
+	if len(trimmed) != 64 {
+		return nil, errMalformedNsec
+	}
+	var raw [32]byte
+	defer wipeBytes(raw[:])
+	if _, err := hex.Decode(raw[:], trimmed); err != nil {
+		return nil, errMalformedNsec
+	}
+	p := group.NewScalar()
+	if err := p.Decode(raw[:]); err != nil {
+		return nil, fmt.Errorf("decode nsec scalar: %w", err)
+	}
+	return p, nil
+}
+
+// wipeBytes overwrites b with zeros.
+func wipeBytes(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
 }
