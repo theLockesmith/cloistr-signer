@@ -4245,21 +4245,10 @@ func (h *Handler) loadUserVaultKeysCount(ctx context.Context, userID, vaultToken
 	return loaded
 }
 
-// decryptAndVerifyVaultKey decrypts a vault-encrypted key and verifies that
-// the resulting private key derives the stored pubkey. A first generation of
-// cmd/migrate sent the raw hex private key as Vault's `plaintext` field
-// without base64-wrapping it; Vault stored and returns those keys verbatim,
-// so the standard base64-decoding path produces garbage. For those keys we
-// fall back to reading Vault's plaintext field directly. Returns
-// (privateKeyHex, true) on success.
-func decryptAndVerifyVaultKey(ctx context.Context, enc *crypto.VaultEncryptor, key *storage.Key) (string, bool) {
-	privateKey, _, ok := decryptVaultKey(ctx, enc, key)
-	return privateKey, ok
-}
-
-// openVaultKey is decryptAndVerifyVaultKey for callers that hold the Handler:
-// a key that opens only through the legacy raw-plaintext path is re-wrapped
-// into the current format on the way (see rewrapLegacyVaultKey).
+// openVaultKey decrypts a vault-encrypted key and checks that it derives the
+// stored pubkey (see decryptVaultKey). A key that opens only through the
+// legacy raw-plaintext path is re-wrapped into the current format on the way
+// (see rewrapLegacyVaultKey).
 func (h *Handler) openVaultKey(ctx context.Context, enc *crypto.VaultEncryptor, key *storage.Key) (string, bool) {
 	privateKey, legacy, ok := decryptVaultKey(ctx, enc, key)
 	if ok && legacy {
@@ -4305,8 +4294,13 @@ func (h *Handler) rewrapLegacyVaultKey(ctx context.Context, enc *crypto.VaultEnc
 	slog.Info("legacy vault key re-wrapped to the current format", "key_id", key.ID, "pubkey", short)
 }
 
-// decryptVaultKey is decryptAndVerifyVaultKey that also reports whether the
-// key opened only through the legacy raw-plaintext path.
+// decryptVaultKey decrypts a vault-encrypted key and verifies that the
+// resulting private key derives the stored pubkey. A first generation of
+// cmd/migrate sent the raw hex private key as Vault's `plaintext` field
+// without base64-wrapping it; Vault stored and returns those keys verbatim,
+// so the standard base64-decoding path produces garbage. For those keys it
+// falls back to reading Vault's plaintext field directly, and reports
+// legacy=true so the caller can re-wrap the key.
 func decryptVaultKey(ctx context.Context, enc *crypto.VaultEncryptor, key *storage.Key) (privateKeyHex string, legacy bool, ok bool) {
 	// Standard path: Vault plaintext is base64-encoded.
 	privateKey, err := enc.DecryptWithContext(ctx, key.EncryptedNsec)
