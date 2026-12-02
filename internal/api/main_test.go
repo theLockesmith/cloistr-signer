@@ -19,8 +19,11 @@ import (
 // internal/crypto keeps one round trip at the real 600k plus a test pinning the
 // production constant.
 func TestMain(m *testing.M) {
-	restore := crypto.LowerIterationsForTesting()
-	code := m.Run()
-	restore()
-	os.Exit(code)
+	// The production count is deliberately NOT restored after m.Run: a login
+	// starts its key unlock in a background goroutine that can still be
+	// deriving a KEK when the last test returns, and restoring here raced with
+	// it under -race. The process exits on the next line, so nothing reads
+	// the value afterwards anyway.
+	crypto.LowerIterationsForTesting()
+	os.Exit(m.Run())
 }
