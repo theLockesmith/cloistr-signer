@@ -271,6 +271,15 @@ func TestRerunIsIdempotent(t *testing.T) {
 	if _, err := Run(context.Background(), db, f.old, f.new, false); err != nil {
 		t.Fatal(err)
 	}
+	// The fixture's never-encrypted share opens under neither key, and nothing
+	// is left under the old key to confirm it, so the rerun stops, by design
+	// (the runbook requires other_untouched=0 on signer_frost_shares).
+	if _, err := Run(context.Background(), db, f.old, f.new, false); !errors.Is(err, ErrUnconfirmedOldKey) {
+		t.Fatalf("rerun with an unreadable share: err = %v, want ErrUnconfirmedOldKey", err)
+	}
+	if _, err := db.Exec(`DELETE FROM signer_frost_shares WHERE id = 's-raw'`); err != nil {
+		t.Fatal(err)
+	}
 	first := snapshot(t, db)
 	rep, err := Run(context.Background(), db, f.old, f.new, false)
 	if err != nil {
@@ -335,5 +344,43 @@ func TestReportNeverContainsKeyMaterial(t *testing.T) {
 		if strings.Contains(s, secret) {
 			t.Fatal("report contains secret material")
 		}
+	}
+}
+
+// Review MEDIUM: with no "enc:" value under the old key (prod signer_keys has
+// none), a WRONG old key used to leave FROST shares as other_untouched and pass
+// the old_key=0 check; retiring the old key then lost them. Both dry run and
+// apply must fail when nothing confirms the old key and a share opens under
+// neither key.
+func TestWrongOldKeyWithOnlyFrostSharesFails(t *testing.T) {
+	db := openDB(t)
+	realOld, newKey, wrongOld := key(t, "ab"), key(t, "cd"), key(t, "ef")
+	if _, err := db.Exec(`INSERT INTO signer_keys (id, pubkey, encrypted_nsec) VALUES ('k-pbk', 'p1', 'pbk2:salt:ct')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO signer_frost_keys (id, pubkey, threshold, total_shares, group_public_key, verification_shares) VALUES ('fk', 'fp', 2, 3, '\x00', '\x00')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO signer_frost_shares (id, frost_key_id, share_index, encrypted_share, is_local) VALUES ('s1', 'fk', 1, $1, true)`, encB(t, realOld, []byte("share"))); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshot(t, db)
+
+	for _, dry := range []bool{true, false} {
+		rep, err := Run(context.Background(), db, wrongOld, newKey, dry)
+		if !errors.Is(err, ErrUnconfirmedOldKey) {
+			t.Fatalf("dryRun=%v: err = %v, want ErrUnconfirmedOldKey\n%v", dry, err, rep)
+		}
+	}
+	after := snapshot(t, db)
+	for k, v := range before {
+		if after[k] != v {
+			t.Errorf("%s changed", k)
+		}
+	}
+
+	// The right old key is confirmed by the share itself and goes through.
+	if _, err := Run(context.Background(), db, realOld, newKey, false); err != nil {
+		t.Fatalf("right old key refused: %v", err)
 	}
 }

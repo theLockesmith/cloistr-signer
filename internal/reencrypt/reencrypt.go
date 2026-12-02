@@ -51,6 +51,8 @@ const (
 	Other         Class = "other_untouched" // unprefixed text, or raw bytes neither key opens
 )
 
+const frostSharesColumn = "signer_frost_shares.encrypted_share"
+
 // Column counts, by class, for one table column.
 type Column struct {
 	Name   string
@@ -75,6 +77,20 @@ func (r *Report) Blocked() bool {
 	return false
 }
 
+// Unconfirmed reports the ErrUnconfirmedOldKey condition.
+func (r *Report) Unconfirmed() bool {
+	confirmed, unreadableShares := false, false
+	for _, c := range r.Columns {
+		if c.Counts[OldKey] > 0 {
+			confirmed = true
+		}
+		if c.Name == frostSharesColumn && c.Counts[Other] > 0 {
+			unreadableShares = true
+		}
+	}
+	return !confirmed && unreadableShares
+}
+
 func (r *Report) String() string {
 	var b strings.Builder
 	mode := "APPLY"
@@ -90,6 +106,9 @@ func (r *Report) String() string {
 		}
 		fmt.Fprintf(&b, " rewritten=%d\n", c.Rewritten)
 	}
+	if r.Unconfirmed() {
+		b.WriteString("FAILED: nothing opened under the old key and FROST shares open under neither key (wrong old key?); nothing was written\n")
+	}
 	if r.Blocked() {
 		b.WriteString("BLOCKED: some enc: values open under neither key (wrong old key or damaged rows); nothing was written\n")
 	}
@@ -97,6 +116,12 @@ func (r *Report) String() string {
 }
 
 // ErrBlocked is returned when an apply run finds undecryptable enc: values.
+// ErrUnconfirmedOldKey is returned (dry run and apply) when no value opened
+// under the old key and some FROST share opens under neither key. Shares have
+// no prefix, so a wrong old key looks exactly like that: without this check a
+// wrong key passed the old_key=0 check and retiring the real one lost them.
+var ErrUnconfirmedOldKey = errors.New("old key not confirmed by any stored value, and FROST shares open under neither key: wrong OLD_ENCRYPTION_KEY?")
+
 var ErrBlocked = errors.New("refusing to write: enc: values that decrypt under neither key")
 
 // Run classifies every value and, unless dryRun, re-encrypts the old-key ones.
@@ -115,11 +140,14 @@ func Run(ctx context.Context, db *sql.DB, oldKey, newKey *crypto.Encryptor, dryR
 	if err != nil {
 		return nil, err
 	}
+	if !dryRun && check.Blocked() {
+		return check, ErrBlocked
+	}
+	if check.Unconfirmed() {
+		return check, ErrUnconfirmedOldKey
+	}
 	if dryRun {
 		return check, nil
-	}
-	if check.Blocked() {
-		return check, ErrBlocked
 	}
 	return r.pass(ctx, false)
 }
@@ -259,7 +287,7 @@ func (r *Reencryptor) textColumn(ctx context.Context, dryRun bool, table, idCol,
 // frostShares handles signer_frost_shares.encrypted_share: raw AES-GCM bytes
 // with no prefix, so the only test is which key opens them.
 func (r *Reencryptor) frostShares(ctx context.Context, dryRun bool) (*Column, error) {
-	out := &Column{Name: "signer_frost_shares.encrypted_share", Counts: map[Class]int{}}
+	out := &Column{Name: frostSharesColumn, Counts: map[Class]int{}}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
