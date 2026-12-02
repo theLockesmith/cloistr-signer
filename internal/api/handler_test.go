@@ -12,6 +12,7 @@ import (
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/auth"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/signer"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
@@ -31,11 +32,15 @@ func testHandler(t *testing.T) (*Handler, *storage.MemoryStorage) {
 
 	store := storage.NewMemoryStorage()
 
-	// Create signer with nil relay client and nil encryptor - tests that need
-	// signer methods should handle nil checks appropriately
-	s := signer.New(cfg, store, nil, nil, nil, nil, nil)
+	// Production always has an at-rest encryptor (ENCRYPTION_KEY is required),
+	// so the test handler has one too. Nil relay client.
+	enc, err := crypto.NewEncryptor(strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatalf("test encryptor: %v", err)
+	}
+	s := signer.New(cfg, store, nil, enc, nil, nil, nil)
 
-	h := NewHandler(cfg, s, store, nil, nil)
+	h := NewHandler(cfg, s, store, enc, nil)
 	return h, store
 }
 
@@ -2543,5 +2548,24 @@ func TestFrostShare_EncryptionIsolation(t *testing.T) {
 	}
 	if len(allShares) != 2 {
 		t.Errorf("ListFrostShares() = %d, want 2", len(allShares))
+	}
+}
+
+func TestHandleCreateKey_NoEncryptorRefusesPlaintext(t *testing.T) {
+	h, store := testHandler(t)
+	h.encryptor = nil // no local encryptor and no Vault session
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/keys", strings.NewReader(`{"name": "plain"}`))
+	req.Header.Set("Content-Type", "application/json")
+	addAuthHeader(t, h, req)
+	rr := httptest.NewRecorder()
+	h.handleKeys(rr, req)
+
+	if rr.Code == http.StatusCreated {
+		t.Fatal("key created with no encryptor (stored in plaintext)")
+	}
+	keys, _ := store.ListKeys(context.Background(), testUserID)
+	if len(keys) != 0 {
+		t.Fatalf("%d key(s) stored with no encryptor", len(keys))
 	}
 }

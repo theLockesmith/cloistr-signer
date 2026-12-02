@@ -3,6 +3,7 @@ package frost
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 
@@ -114,8 +115,7 @@ func (kg *KeyGenerator) GenerateKey(config *KeyGenConfig) (*KeyGenResult, error)
 			}
 			encryptedShare = encrypted
 		} else {
-			// Store unencrypted (not recommended for production)
-			encryptedShare = shareBytes
+			return nil, errors.New("no encryptor: refusing to store FROST share unencrypted")
 		}
 
 		shares[i] = &FrostShare{
@@ -164,7 +164,7 @@ func (kg *KeyGenerator) ImportShare(frostKeyID string, shareIndex int, shareData
 			}
 			encryptedShare = encrypted
 		} else {
-			encryptedShare = shareData
+			return nil, errors.New("no encryptor: refusing to store FROST share unencrypted")
 		}
 	}
 
@@ -184,7 +184,7 @@ func (kg *KeyGenerator) ImportShare(frostKeyID string, shareIndex int, shareData
 type ShareBundle struct {
 	FrostKeyID         string `json:"frost_key_id"`
 	ShareIndex         int    `json:"share_index"`
-	ShareData          string `json:"share_data"`      // Hex-encoded share
+	ShareData          string `json:"share_data"`       // Hex-encoded share
 	GroupPublicKey     string `json:"group_public_key"` // Hex-encoded group public key
 	Threshold          int    `json:"threshold"`
 	TotalShares        int    `json:"total_shares"`

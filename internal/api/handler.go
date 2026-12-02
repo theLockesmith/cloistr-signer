@@ -767,6 +767,11 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		encryptedKey = encrypted
+	} else {
+		// Never store a private key in plaintext.
+		slog.Error("no encryptor available; refusing to store key unencrypted")
+		h.errorResponse(w, http.StatusInternalServerError, "failed to encrypt key")
+		return
 	}
 
 	key := &storage.Key{
@@ -864,6 +869,11 @@ func (h *Handler) handleCreateProxyKey(w http.ResponseWriter, r *http.Request, r
 			return
 		}
 		encryptedKey = encrypted
+	} else {
+		// Never store a private key in plaintext.
+		slog.Error("no encryptor available; refusing to store key unencrypted")
+		h.errorResponse(w, http.StatusInternalServerError, "failed to encrypt key")
+		return
 	}
 
 	key := &storage.Key{
