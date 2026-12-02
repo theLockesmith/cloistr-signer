@@ -392,6 +392,10 @@ func (h *Handler) registerSPARoutes(mux *http.ServeMux) {
 	// Create SPA handler
 	spa := NewSPAHandler(DevSPAPath())
 
+	// Runtime config for the UI. An exact route, so it never falls through to
+	// the SPA's index.html.
+	mux.HandleFunc("/config.js", runtimeConfigHandler())
+
 	// Legacy web API endpoints (for backward compatibility with existing clients)
 	mux.HandleFunc("/web/api/login", h.handleAPILogin)
 	mux.HandleFunc("/web/api/login/nip07", h.handleAPINIP07Login)
@@ -415,6 +419,10 @@ func (h *Handler) registerSPARoutes(mux *http.ServeMux) {
 // registerTemplateRoutes registers routes for Go template-based UI (legacy)
 func (h *Handler) registerTemplateRoutes(mux *http.ServeMux) {
 	slog.Info("serving Go templates for web UI")
+
+	// Runtime config, served in template mode too so the route is the same
+	// whichever UI is built in.
+	mux.HandleFunc("/config.js", runtimeConfigHandler())
 
 	// Static files
 	mux.HandleFunc("/static/", h.handleStatic)

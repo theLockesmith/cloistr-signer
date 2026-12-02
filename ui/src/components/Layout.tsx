@@ -124,11 +124,11 @@ export function Layout() {
 
       <Footer />
 
-      {/* Login Modal */}
+      {/* Login Modal. No signerUrl prop: it reads the deployment's
+          /config.js (window.__CLOISTR_CONFIG__.signerUrl). */}
       <LoginModal
         isOpen={loginModalOpen}
         onClose={hideLoginModal}
-        signerUrl="https://signer.cloistr.xyz"
         mode="session"
         onSession={loginWithSession}
       />

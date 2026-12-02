@@ -13,6 +13,10 @@
   </head>
   <body>
     <div id="root"></div>
+    <!-- Runtime config written by the signer from its environment at start
+         (internal/web/runtime_config.go). A plain script, not a fetch, so it
+         is set before any module reads it. -->
+    <script src="/config.js"></script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
