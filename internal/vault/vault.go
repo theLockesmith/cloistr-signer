@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -527,6 +528,57 @@ func (c *Client) TransitDecrypt(ctx context.Context, keyName, ciphertext string)
 		return "", fmt.Errorf("failed to decode response: %w", err)
 	}
 
+	return result.Data.Plaintext, nil
+}
+
+// TransitDecryptBytesWithToken is TransitDecryptWithToken for callers that
+// want the decoded plaintext as bytes they can zero. The JSON decoder turns
+// Vault's base64 plaintext field straight into a []byte, so the plaintext never
+// becomes a Go string (which cannot be zeroed), and the response body buffer
+// is zeroed before returning. Copies inside net/http and TLS buffers remain out
+// of reach; this narrows the plaintext's lifetime, it does not end it.
+func (c *Client) TransitDecryptBytesWithToken(ctx context.Context, token, keyName, ciphertext string) ([]byte, error) {
+	start := time.Now()
+	defer func() {
+		metrics.RecordVaultLatency("transit_decrypt", time.Since(start))
+	}()
+
+	body, err := json.Marshal(map[string]string{"ciphertext": ciphertext})
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal payload: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", c.address+"/v1/transit/decrypt/"+keyName, bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+	req.Header.Set("X-Vault-Token", token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decrypt: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(bodyBytes))
+	}
+
+	raw, err := io.ReadAll(resp.Body)
+	defer clear(raw)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read response: %w", err)
+	}
+	var result struct {
+		Data struct {
+			Plaintext []byte `json:"plaintext"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &result); err != nil {
+		clear(result.Data.Plaintext)
+		return nil, fmt.Errorf("failed to decode response: %w", err)
+	}
 	return result.Data.Plaintext, nil
 }
 

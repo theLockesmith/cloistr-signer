@@ -16,27 +16,15 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
-// failingMigrateStore fails every write the FROST migration can make after
-// the share is prepared, including the rollback of the key type, the way a
-// database that drops mid-migration would.
+// failingMigrateStore fails the FROST migration's one storage write, the way a
+// database that drops mid-migration would. The migration writes only through
+// CompleteFrostMigration, which flips the key type, wipes the nsec and stores
+// the share in one transaction.
 type failingMigrateStore struct {
 	storage.Storage
-	updateKeyCalls int
 }
 
 var errInjected = errors.New("injected storage failure")
-
-func (f *failingMigrateStore) UpdateKey(ctx context.Context, key *storage.Key) error {
-	f.updateKeyCalls++
-	if f.updateKeyCalls > 1 {
-		return errInjected // the rollback write
-	}
-	return f.Storage.UpdateKey(ctx, key)
-}
-
-func (f *failingMigrateStore) UpdateKeyEncryption(ctx context.Context, keyID, encryptedNsec, encryptionMethod string) error {
-	return errInjected
-}
 
 func (f *failingMigrateStore) CompleteFrostMigration(ctx context.Context, share *storage.FrostUserShare) error {
 	return errInjected
