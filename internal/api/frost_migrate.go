@@ -206,11 +206,15 @@ func (h *Handler) handleFrostMigratePathA(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Flip Key.KeyType to frost-user AND wipe the old nsec ciphertext.
-	// If either fails, we roll back the FrostUserShare row above.
+	// Flip Key.KeyType to frost-user, THEN wipe the old nsec ciphertext.
+	//
+	// The wipe goes through UpdateKeyEncryption: UpdateKey's SQL UPDATE never
+	// writes encrypted_nsec, so clearing it there left the full nsec in the
+	// row on Postgres while the key claimed to be frost-user. The order keeps
+	// the key usable on failure: the type flip is undone if the wipe fails,
+	// and the nsec is never wiped from a key still typed local.
+	origType := key.KeyType
 	key.KeyType = storage.KeyTypeFrostUser
-	key.EncryptedNsec = ""
-	key.EncryptionMethod = "vault"
 	if err := h.storage.UpdateKey(ctx, key); err != nil {
 		// Rollback the share row.
 		_ = h.storage.DeleteFrostUserShare(ctx, shareID)
@@ -219,6 +223,20 @@ func (h *Handler) handleFrostMigratePathA(w http.ResponseWriter, r *http.Request
 		h.errorResponse(w, http.StatusInternalServerError, "failed to update key")
 		return
 	}
+	if err := h.storage.UpdateKeyEncryption(ctx, key.ID, "", "vault"); err != nil {
+		key.KeyType = origType
+		if rbErr := h.storage.UpdateKey(ctx, key); rbErr != nil {
+			slog.Error("migrate: wiping nsec failed AND restoring the key type failed",
+				"error", err, "rollback_error", rbErr, "key_id", keyID)
+		}
+		_ = h.storage.DeleteFrostUserShare(ctx, shareID)
+		slog.Error("migrate: wiping nsec failed; rolled back key type and share row",
+			"error", err, "key_id", keyID)
+		h.errorResponse(w, http.StatusInternalServerError, "failed to update key")
+		return
+	}
+	key.EncryptedNsec = ""
+	key.EncryptionMethod = "vault"
 
 	slog.Info("frost migrate Path A completed",
 		"user_id", claims.UserID,

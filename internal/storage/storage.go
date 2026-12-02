@@ -980,14 +980,29 @@ func (m *MemoryStorage) UpdateKey(ctx context.Context, key *Key) error {
 		return ErrKeyNotFound
 	}
 
-	// Handle name change
-	if existing.Name != key.Name && existing.Name != "" {
+	// Write exactly the columns the SQL backends' UPDATE writes, and nothing
+	// else. Storing the whole struct here once hid a production bug: a caller
+	// that cleared EncryptedNsec through UpdateKey passed every memory-backed
+	// test while Postgres kept the ciphertext. Pubkey, the secret, the owner,
+	// IsPrimary, SingleGrant and the created_* fields each have their own call
+	// or are set at creation only; RelayMode has no column at all.
+	stored := cloneKey(existing)
+	stored.Name = key.Name
+	stored.RequireApproval = key.RequireApproval
+	stored.DisposableMode = key.DisposableMode
+	stored.CoverTraffic = key.CoverTraffic
+	stored.TorEgress = key.TorEgress
+	stored.Relays = append([]string(nil), key.Relays...)
+	if key.Relays == nil {
+		stored.Relays = nil
+	}
+	stored.KeyType = key.KeyType
+	stored.BunkerURI = key.BunkerURI
+	stored.UpstreamPubkey = key.UpstreamPubkey
+
+	if existing.Name != stored.Name && existing.Name != "" {
 		delete(m.keysByName, existing.Name)
 	}
-
-	stored := cloneKey(key)
-	stored.SingleGrant = existing.SingleGrant // set at creation only
-	stored.IsPrimary = existing.IsPrimary     // SetPrimaryKey only, as in the SQL backends
 	m.putKey(stored)
 	return nil
 }
