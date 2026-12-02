@@ -23,7 +23,7 @@ import (
 const (
 	defaultDialRate        = 4  // new connections per second, per relay host
 	defaultDialBurst       = 15 // connections that may open at once, per relay host
-	defaultDialInFlight    = 4  // background (warm-up) dials in flight at once
+	defaultDialInFlight    = 4  // background (warm-up, reconnect) dials in flight at once; urgent dials (needed to send a response) bypass this cap but still take a pacer token
 	defaultDial429Retries  = 5
 	defaultDial429Backoff  = 500 * time.Millisecond
 	defaultDial429MaxDelay = 8 * time.Second

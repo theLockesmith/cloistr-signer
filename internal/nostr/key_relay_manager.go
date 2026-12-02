@@ -220,8 +220,10 @@ func (c *KeyRelayClient) authenticateRelay(ctx context.Context, relay *nostr.Rel
 	// Get the public URL for this relay (for AUTH event relay tag)
 	publicURL := c.getPublicURL(relay.URL)
 
-	// Short timeout - if relay doesn't respond to AUTH quickly, continue without it
-	authCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	// Short timeout - if relay doesn't respond to AUTH quickly, continue without it.
+	// Derived from the caller's context so a cancelled login or Disconnect
+	// stops waiting at once instead of running out the full timeout.
+	authCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
 	return relay.Auth(authCtx, func(event *nostr.Event) error {
