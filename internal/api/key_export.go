@@ -141,7 +141,14 @@ func (h *Handler) decryptOwnedKey(ctx context.Context, user *storage.User, passw
 			return "", err
 		}
 		if priv, err = pe.Decrypt(key.EncryptedNsec); err != nil {
-			return "", err
+			// Same fallback as login: the copy a pbk2: re-wrap retained.
+			prev, perr := h.storage.GetKeyPrevCiphertext(ctx, key.ID)
+			if perr != nil || prev == "" {
+				return "", err
+			}
+			if priv, perr = pe.Decrypt(prev); perr != nil {
+				return "", err
+			}
 		}
 	case crypto.IsVaultEncrypted(key.EncryptedNsec):
 		if h.vaultClient == nil || !h.config.Vault.Enabled {

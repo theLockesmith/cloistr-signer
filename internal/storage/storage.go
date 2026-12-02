@@ -525,6 +525,11 @@ type FrostShare struct {
 	CreatedAt       time.Time `json:"created_at"`
 }
 
+// ErrCiphertextChanged is returned by RewrapKeyCiphertext when the key no longer
+// holds the ciphertext the caller re-wrapped (another login or a password change
+// got there first). Nothing was written.
+var ErrCiphertextChanged = errors.New("key ciphertext changed since it was read")
+
 // Storage interface for key and session management
 type Storage interface {
 	// Key management
@@ -535,7 +540,18 @@ type Storage interface {
 	ListKeys(ctx context.Context, ownerID string) ([]*Key, error) // Filter by owner for user isolation
 	ListAllKeys(ctx context.Context) ([]*Key, error)              // Admin only - no owner filter
 	UpdateKey(ctx context.Context, key *Key) error
-	UpdateKeyEncryption(ctx context.Context, keyID, encryptedNsec, encryptionMethod string) error // For migration
+	// UpdateKeyEncryption replaces a key's ciphertext outright and clears any
+	// retained previous ciphertext. Use it when the wrapping secret itself changes
+	// (password change, recovery): the old copy must not outlive the old secret.
+	UpdateKeyEncryption(ctx context.Context, keyID, encryptedNsec, encryptionMethod string) error
+	// RewrapKeyCiphertext swaps in newCiphertext only if the key still holds
+	// expectedOld, and keeps expectedOld as the key's previous ciphertext in the
+	// same write, so an unreadable replacement never costs the only readable copy.
+	// Returns ErrCiphertextChanged if the stored ciphertext is no longer expectedOld.
+	RewrapKeyCiphertext(ctx context.Context, keyID, expectedOld, newCiphertext, encryptionMethod string) error
+	// GetKeyPrevCiphertext returns the ciphertext RewrapKeyCiphertext retained, or
+	// "" if there is none.
+	GetKeyPrevCiphertext(ctx context.Context, keyID string) (string, error)
 	DeleteKey(ctx context.Context, id string) error
 
 	// SetPrimaryKey makes keyID the owner's identity key and clears the flag
@@ -781,6 +797,7 @@ type MemoryStorage struct {
 	keys               map[string]*Key
 	keysByPubkey       map[string]*Key
 	keysByName         map[string]*Key
+	keyPrevCiphertext  map[string]string // key ID -> ciphertext retained by RewrapKeyCiphertext
 	permissions        map[string]map[string]*Permission // keyID -> userPubkey -> Permission
 	sessions           map[string]*Session
 	policies           map[string]*Policy
@@ -973,7 +990,37 @@ func (m *MemoryStorage) UpdateKeyEncryption(ctx context.Context, keyID, encrypte
 
 	key.EncryptedNsec = encryptedNsec
 	key.EncryptionMethod = encryptionMethod
+	delete(m.keyPrevCiphertext, keyID)
 	return nil
+}
+
+func (m *MemoryStorage) RewrapKeyCiphertext(ctx context.Context, keyID, expectedOld, newCiphertext, encryptionMethod string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	key, exists := m.keys[keyID]
+	if !exists {
+		return ErrKeyNotFound
+	}
+	if key.EncryptedNsec != expectedOld {
+		return ErrCiphertextChanged
+	}
+	if m.keyPrevCiphertext == nil {
+		m.keyPrevCiphertext = make(map[string]string)
+	}
+	m.keyPrevCiphertext[keyID] = expectedOld
+	key.EncryptedNsec = newCiphertext
+	key.EncryptionMethod = encryptionMethod
+	return nil
+}
+
+func (m *MemoryStorage) GetKeyPrevCiphertext(ctx context.Context, keyID string) (string, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if _, exists := m.keys[keyID]; !exists {
+		return "", ErrKeyNotFound
+	}
+	return m.keyPrevCiphertext[keyID], nil
 }
 
 func (m *MemoryStorage) DeleteKey(ctx context.Context, id string) error {
@@ -987,6 +1034,7 @@ func (m *MemoryStorage) DeleteKey(ctx context.Context, id string) error {
 
 	delete(m.keys, id)
 	delete(m.keysByPubkey, key.Pubkey)
+	delete(m.keyPrevCiphertext, id)
 	if key.Name != "" {
 		delete(m.keysByName, key.Name)
 	}

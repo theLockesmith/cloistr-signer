@@ -4,14 +4,16 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"golang.org/x/crypto/pbkdf2"
-	"crypto/sha256"
 )
 
 // PassphraseEncryptor encrypts key material under a KEK derived from the user's login
@@ -39,13 +41,34 @@ import (
 // passphrase (see ReWrap) or the material becomes unreadable, and a forgotten passphrase
 // means the key is unrecoverable by anyone, including the operator. That is the intended
 // trade-off -- it is what "the server cannot decrypt without you" actually costs.
+//
+// Two formats share that layout:
+//
+//	pbk:   the salt is random per key, so loading N keys costs N derivations.
+//	pbk2:  every key a user owns carries the SAME salt (the user's salt), so the
+//	       encryptor derives the KEK once and reuses it for all of them.
+//
+// A per-key salt buys nothing here: every key is under the same passphrase, so
+// cracking any one ciphertext yields the passphrase for all of them. What it did
+// cost was one 600k-iteration derivation per key at every login -- 75 keys took
+// about 84 seconds, and a key could not sign until its turn came.
 type PassphraseEncryptor struct {
 	passphrase string
+
+	// keks caches derived KEKs by salt for the lifetime of this encryptor, which
+	// callers scope to one operation (a login, a password change). It holds
+	// nothing the passphrase field does not already let this value recompute.
+	mu   sync.Mutex
+	keks map[string][]byte
 }
 
 const (
-	// PassphrasePrefix identifies passphrase-KEK ciphertext.
+	// PassphrasePrefix identifies passphrase-KEK ciphertext with a per-key salt.
 	PassphrasePrefix = "pbk:"
+
+	// PassphrasePrefixV2 identifies passphrase-KEK ciphertext under the user's
+	// shared salt. Same byte layout as PassphrasePrefix.
+	PassphrasePrefixV2 = "pbk2:"
 
 	// DefaultPBKDF2Iterations matches the browser-side IndexedDB/FROST-share
 	// discipline (600k, OWASP-recommended for PBKDF2-HMAC-SHA-256). This is the
@@ -102,23 +125,86 @@ func NewPassphraseEncryptor(passphrase string) (*PassphraseEncryptor, error) {
 	return &PassphraseEncryptor{passphrase: passphrase}, nil
 }
 
-// IsPassphraseEncrypted reports whether a value was encrypted with a passphrase KEK.
+// IsPassphraseEncrypted reports whether a value was encrypted with a passphrase KEK,
+// in either format.
 func IsPassphraseEncrypted(value string) bool {
-	return strings.HasPrefix(value, PassphrasePrefix)
+	return strings.HasPrefix(value, PassphrasePrefix) || strings.HasPrefix(value, PassphrasePrefixV2)
 }
 
-// deriveKEK stretches the passphrase into an AES-256 key using the given salt.
+// IsPassphraseEncryptedV2 reports whether a value is in the shared-salt format.
+func IsPassphraseEncryptedV2(value string) bool {
+	return strings.HasPrefix(value, PassphrasePrefixV2)
+}
+
+// kdfDerivations counts PBKDF2 runs process-wide. Tests read it to prove a load
+// costs one derivation, not one per key; nothing in production branches on it.
+var kdfDerivations atomic.Int64
+
+// KDFDerivations returns the number of PBKDF2 derivations run so far.
+func KDFDerivations() int64 { return kdfDerivations.Load() }
+
+// deriveKEK stretches the passphrase into an AES-256 key using the given salt,
+// reusing an earlier derivation for the same salt.
 func (p *PassphraseEncryptor) deriveKEK(salt []byte) []byte {
-	return pbkdf2.Key([]byte(p.passphrase), salt, pbkdf2Iterations, pbkdf2KeyLen, sha256.New)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if k, ok := p.keks[string(salt)]; ok {
+		return k
+	}
+	k := pbkdf2.Key([]byte(p.passphrase), salt, pbkdf2Iterations, pbkdf2KeyLen, sha256.New)
+	kdfDerivations.Add(1)
+	if p.keks == nil {
+		p.keks = make(map[string][]byte)
+	}
+	p.keks[string(salt)] = k
+	return k
 }
 
-// EncryptBytes encrypts plaintext under a freshly-salted passphrase-derived KEK.
-func (p *PassphraseEncryptor) EncryptBytes(plaintext []byte) ([]byte, error) {
+// NewUserSalt returns a fresh random salt for a user's pbk2 keys.
+func NewUserSalt() ([]byte, error) {
 	salt := make([]byte, pbkdf2SaltLen)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
 		return nil, fmt.Errorf("failed to generate salt: %w", err)
 	}
+	return salt, nil
+}
 
+// PassphraseSalt returns the salt embedded in a pbk: or pbk2: ciphertext.
+func PassphraseSalt(ciphertext string) ([]byte, error) {
+	raw, err := decodePassphraseCiphertext(ciphertext)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) < pbkdf2SaltLen {
+		return nil, fmt.Errorf("%w: too short for salt", ErrInvalidCiphertext)
+	}
+	return raw[:pbkdf2SaltLen], nil
+}
+
+// EncryptWithUserSalt encrypts plaintext under the KEK for the given user salt and
+// returns it in the pbk2: format. Every key a user owns should use the same salt.
+func (p *PassphraseEncryptor) EncryptWithUserSalt(plaintext string, salt []byte) (string, error) {
+	if len(salt) != pbkdf2SaltLen {
+		return "", fmt.Errorf("user salt must be %d bytes, got %d", pbkdf2SaltLen, len(salt))
+	}
+	raw, err := p.sealWithSalt([]byte(plaintext), salt)
+	if err != nil {
+		return "", err
+	}
+	return PassphrasePrefixV2 + base64.StdEncoding.EncodeToString(raw), nil
+}
+
+// EncryptBytes encrypts plaintext under a freshly-salted passphrase-derived KEK.
+func (p *PassphraseEncryptor) EncryptBytes(plaintext []byte) ([]byte, error) {
+	salt, err := NewUserSalt()
+	if err != nil {
+		return nil, err
+	}
+	return p.sealWithSalt(plaintext, salt)
+}
+
+// sealWithSalt returns salt || nonce || AES-GCM(KEK(salt), plaintext).
+func (p *PassphraseEncryptor) sealWithSalt(plaintext, salt []byte) ([]byte, error) {
 	gcm, err := newGCM(p.deriveKEK(salt))
 	if err != nil {
 		return nil, err
@@ -131,7 +217,7 @@ func (p *PassphraseEncryptor) EncryptBytes(plaintext []byte) ([]byte, error) {
 
 	// salt || nonce || ciphertext -- Seal appends to the nonce prefix.
 	sealed := gcm.Seal(nonce, nonce, plaintext, nil)
-	return append(salt, sealed...), nil
+	return append(append([]byte{}, salt...), sealed...), nil
 }
 
 // DecryptBytes reverses EncryptBytes, recovering the salt from the ciphertext.
@@ -168,11 +254,27 @@ func (p *PassphraseEncryptor) Encrypt(plaintext string) (string, error) {
 	return PassphrasePrefix + base64.StdEncoding.EncodeToString(raw), nil
 }
 
-// Decrypt decrypts ciphertext produced by Encrypt, with or without the prefix.
-func (p *PassphraseEncryptor) Decrypt(ciphertext string) (string, error) {
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(ciphertext, PassphrasePrefix))
+// decodePassphraseCiphertext strips either prefix (or none) and base64-decodes.
+func decodePassphraseCiphertext(ciphertext string) ([]byte, error) {
+	body := ciphertext
+	if strings.HasPrefix(body, PassphrasePrefixV2) {
+		body = strings.TrimPrefix(body, PassphrasePrefixV2)
+	} else {
+		body = strings.TrimPrefix(body, PassphrasePrefix)
+	}
+	raw, err := base64.StdEncoding.DecodeString(body)
 	if err != nil {
-		return "", fmt.Errorf("%w: base64 decode failed: %v", ErrInvalidCiphertext, err)
+		return nil, fmt.Errorf("%w: base64 decode failed: %v", ErrInvalidCiphertext, err)
+	}
+	return raw, nil
+}
+
+// Decrypt decrypts ciphertext produced by Encrypt or EncryptWithUserSalt, with or
+// without the prefix.
+func (p *PassphraseEncryptor) Decrypt(ciphertext string) (string, error) {
+	raw, err := decodePassphraseCiphertext(ciphertext)
+	if err != nil {
+		return "", err
 	}
 	plaintext, err := p.DecryptBytes(raw)
 	if err != nil {

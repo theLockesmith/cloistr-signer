@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"errors"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -127,6 +128,11 @@ func (ps *PostgresStorage) migrate() error {
 	-- renaming a key silently moved both the platform identity and the nsec
 	-- recovery anchor, and two keys could claim it at once.
 	ALTER TABLE signer_keys ADD COLUMN IF NOT EXISTS is_primary BOOLEAN NOT NULL DEFAULT FALSE;
+
+	-- The ciphertext a key held before its last login re-wrap (pbk: -> pbk2:),
+	-- kept so an unreadable replacement never costs the only readable copy.
+	-- Cleared whenever the wrapping secret changes (UpdateKeyEncryption).
+	ALTER TABLE signer_keys ADD COLUMN IF NOT EXISTS encrypted_nsec_prev TEXT;
 
 	-- At most one primary per owner. Partial, so the many non-primary keys do
 	-- not collide with each other on a plain UNIQUE.
@@ -773,7 +779,7 @@ func (ps *PostgresStorage) UpdateKey(ctx context.Context, key *Key) error {
 // UpdateKeyEncryption updates only the encryption-related fields of a key (for migration)
 func (ps *PostgresStorage) UpdateKeyEncryption(ctx context.Context, keyID, encryptedNsec, encryptionMethod string) error {
 	result, err := ps.db.ExecContext(ctx, `
-		UPDATE signer_keys SET encrypted_nsec = $1, encryption_method = $2
+		UPDATE signer_keys SET encrypted_nsec = $1, encryption_method = $2, encrypted_nsec_prev = NULL
 		WHERE id = $3`,
 		encryptedNsec, encryptionMethod, keyID)
 	if err != nil {
@@ -787,6 +793,47 @@ func (ps *PostgresStorage) UpdateKeyEncryption(ctx context.Context, keyID, encry
 		return ErrKeyNotFound
 	}
 	return nil
+}
+
+// RewrapKeyCiphertext swaps in a new ciphertext only if the key still holds
+// expectedOld, retaining expectedOld in encrypted_nsec_prev in the same UPDATE.
+func (ps *PostgresStorage) RewrapKeyCiphertext(ctx context.Context, keyID, expectedOld, newCiphertext, encryptionMethod string) error {
+	result, err := ps.db.ExecContext(ctx, `
+		UPDATE signer_keys
+		SET encrypted_nsec_prev = $1, encrypted_nsec = $2, encryption_method = $3
+		WHERE id = $4 AND encrypted_nsec = $5`,
+		expectedOld, newCiphertext, encryptionMethod, keyID, expectedOld)
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 1 {
+		return nil
+	}
+	var one int
+	switch err := ps.db.QueryRowContext(ctx, `SELECT 1 FROM signer_keys WHERE id = $1`, keyID).Scan(&one); {
+	case errors.Is(err, sql.ErrNoRows):
+		return ErrKeyNotFound
+	case err != nil:
+		return err
+	}
+	return ErrCiphertextChanged
+}
+
+// GetKeyPrevCiphertext returns the ciphertext RewrapKeyCiphertext retained, or "".
+func (ps *PostgresStorage) GetKeyPrevCiphertext(ctx context.Context, keyID string) (string, error) {
+	var prev sql.NullString
+	err := ps.db.QueryRowContext(ctx, `SELECT encrypted_nsec_prev FROM signer_keys WHERE id = $1`, keyID).Scan(&prev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrKeyNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	return prev.String, nil
 }
 
 func (ps *PostgresStorage) DeleteKey(ctx context.Context, id string) error {

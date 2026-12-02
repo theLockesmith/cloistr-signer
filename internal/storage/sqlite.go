@@ -137,6 +137,8 @@ func (ss *SQLiteStorage) initSchema() error {
 		key_type TEXT NOT NULL DEFAULT 'local',
 		encrypted_nsec TEXT,
 		encryption_method TEXT DEFAULT 'local',
+		-- Ciphertext retained by the last login re-wrap; see the Postgres schema.
+		encrypted_nsec_prev TEXT,
 		bunker_uri TEXT,
 		upstream_pubkey TEXT,
 		require_approval INTEGER NOT NULL DEFAULT 0,
@@ -1241,7 +1243,7 @@ func (ss *SQLiteStorage) UpdateKey(ctx context.Context, key *Key) error {
 
 func (ss *SQLiteStorage) UpdateKeyEncryption(ctx context.Context, keyID, encryptedNsec, encryptionMethod string) error {
 	result, err := ss.db.ExecContext(ctx, `
-		UPDATE signer_keys SET encrypted_nsec = ?, encryption_method = ?
+		UPDATE signer_keys SET encrypted_nsec = ?, encryption_method = ?, encrypted_nsec_prev = NULL
 		WHERE id = ?`,
 		encryptedNsec, encryptionMethod, keyID)
 	if err != nil {
@@ -1255,6 +1257,47 @@ func (ss *SQLiteStorage) UpdateKeyEncryption(ctx context.Context, keyID, encrypt
 		return ErrKeyNotFound
 	}
 	return nil
+}
+
+// RewrapKeyCiphertext swaps in a new ciphertext only if the key still holds
+// expectedOld, retaining expectedOld in encrypted_nsec_prev in the same UPDATE.
+func (ss *SQLiteStorage) RewrapKeyCiphertext(ctx context.Context, keyID, expectedOld, newCiphertext, encryptionMethod string) error {
+	result, err := ss.db.ExecContext(ctx, `
+		UPDATE signer_keys
+		SET encrypted_nsec_prev = ?, encrypted_nsec = ?, encryption_method = ?
+		WHERE id = ? AND encrypted_nsec = ?`,
+		expectedOld, newCiphertext, encryptionMethod, keyID, expectedOld)
+	if err != nil {
+		return err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rows == 1 {
+		return nil
+	}
+	var one int
+	switch err := ss.db.QueryRowContext(ctx, `SELECT 1 FROM signer_keys WHERE id = ?`, keyID).Scan(&one); {
+	case errors.Is(err, sql.ErrNoRows):
+		return ErrKeyNotFound
+	case err != nil:
+		return err
+	}
+	return ErrCiphertextChanged
+}
+
+// GetKeyPrevCiphertext returns the ciphertext RewrapKeyCiphertext retained, or "".
+func (ss *SQLiteStorage) GetKeyPrevCiphertext(ctx context.Context, keyID string) (string, error) {
+	var prev sql.NullString
+	err := ss.db.QueryRowContext(ctx, `SELECT encrypted_nsec_prev FROM signer_keys WHERE id = ?`, keyID).Scan(&prev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrKeyNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	return prev.String, nil
 }
 
 func (ss *SQLiteStorage) DeleteKey(ctx context.Context, id string) error {
