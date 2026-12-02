@@ -102,7 +102,7 @@ func (c *Client) transitCall(ctx context.Context, op, method, path string, paylo
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		b := readVaultErrorBody(resp.Body)
 		return fmt.Errorf("vault error (status %d): %s", resp.StatusCode, string(b))
 	}
 	if out == nil {
