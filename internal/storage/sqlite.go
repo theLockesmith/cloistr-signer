@@ -3507,3 +3507,68 @@ func (ss *SQLiteStorage) CleanExpiredLightningChallenges(ctx context.Context) er
 	_, err := ss.db.ExecContext(ctx, `DELETE FROM signer_lightning_challenges WHERE datetime(expires_at) <= datetime('now')`)
 	return err
 }
+
+// CompleteFrostMigration: see the Storage interface. The key row is updated
+// first, conditionally on key_type = local, which also takes its row lock, so
+// two migrations of one key serialize here and the second finds 0 rows.
+func (ss *SQLiteStorage) CompleteFrostMigration(ctx context.Context, share *FrostUserShare) error {
+	now := time.Now()
+	if share.CreatedAt.IsZero() {
+		share.CreatedAt = now
+	}
+	share.UpdatedAt = now
+
+	tx, err := ss.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE signer_keys SET key_type = ?, encrypted_nsec = '', encryption_method = 'vault', encrypted_nsec_prev = NULL
+		WHERE id = ? AND key_type = ?`,
+		KeyTypeFrostUser, share.KeyID, KeyTypeLocal)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		var one int
+		switch err := tx.QueryRowContext(ctx, `SELECT 1 FROM signer_keys WHERE id = ?`, share.KeyID).Scan(&one); {
+		case err == sql.ErrNoRows:
+			return ErrKeyNotFound
+		case err != nil:
+			return err
+		}
+		return ErrFrostMigrationConflict
+	}
+
+	var one int
+	switch err := tx.QueryRowContext(ctx, `SELECT 1 FROM signer_frost_user_shares WHERE key_id = ?`, share.KeyID).Scan(&one); {
+	case err == nil:
+		return ErrFrostMigrationConflict
+	case err != sql.ErrNoRows:
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO signer_frost_user_shares
+			(id, key_id, owner_id, share_index, encrypted_share, verification_share,
+			 threshold, total_shares, rotation_generation, created_at, updated_at,
+			 encrypted_user_share_at_dkg, user_verification_share)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		share.ID, share.KeyID, share.OwnerID, share.ShareIndex,
+		share.EncryptedShare, share.VerificationShare,
+		share.Threshold, share.TotalShares, share.RotationGeneration,
+		formatTime(share.CreatedAt), formatTime(share.UpdatedAt),
+		share.EncryptedUserShareAtDkg, nullStr(share.UserVerificationShareHex)); err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return ErrFrostUserShareExists
+		}
+		return err
+	}
+	return tx.Commit()
+}

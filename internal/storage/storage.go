@@ -721,6 +721,13 @@ type Storage interface {
 	ListFrostUserSharesByOwner(ctx context.Context, ownerID string) ([]*FrostUserShare, error)
 	UpdateFrostUserShare(ctx context.Context, share *FrostUserShare) error
 	DeleteFrostUserShare(ctx context.Context, id string) error
+	// CompleteFrostMigration converts a local key to frost-user in ONE
+	// transaction: it stores the signer share, flips key_type to frost-user
+	// and wipes encrypted_nsec and any retained previous ciphertext. It acts
+	// only while the key is still local and has no share; otherwise nothing
+	// changes and it returns ErrFrostMigrationConflict (ErrKeyNotFound if the
+	// key is gone). Any other failure also leaves nothing written.
+	CompleteFrostMigration(ctx context.Context, share *FrostUserShare) error
 
 	// Passkey (WebAuthn) credential management
 	CreatePasskeyCredential(ctx context.Context, cred *PasskeyCredential) error
@@ -2075,6 +2082,10 @@ var ErrFrostShareNotFound = errors.New("frost share not found")
 var ErrFrostUserShareNotFound = errors.New("frost user share not found")
 var ErrFrostUserShareExists = errors.New("frost user share already exists for this key")
 
+// ErrFrostMigrationConflict: the key is no longer local, or already has a
+// signer share, so another migration got there first. Nothing was changed.
+var ErrFrostMigrationConflict = errors.New("key is already migrated to FROST or being migrated")
+
 func (m *MemoryStorage) CreateFrostKey(ctx context.Context, key *FrostKey) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -2748,5 +2759,40 @@ func (m *MemoryStorage) ClearRetainedDeletion(ctx context.Context, userID, objec
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.retainedDeletions, userID+"|"+object)
+	return nil
+}
+
+func (m *MemoryStorage) CompleteFrostMigration(ctx context.Context, share *FrostUserShare) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	existing, ok := m.keys[share.KeyID]
+	if !ok {
+		return ErrKeyNotFound
+	}
+	if existing.KeyType != KeyTypeLocal {
+		return ErrFrostMigrationConflict
+	}
+	if _, taken := m.frostUserShareByKey[share.KeyID]; taken {
+		return ErrFrostMigrationConflict
+	}
+	if _, taken := m.frostUserShares[share.ID]; taken {
+		return ErrFrostUserShareExists
+	}
+
+	now := time.Now()
+	if share.CreatedAt.IsZero() {
+		share.CreatedAt = now
+	}
+	share.UpdatedAt = now
+	m.frostUserShares[share.ID] = share
+	m.frostUserShareByKey[share.KeyID] = share
+
+	key := cloneKey(existing)
+	key.KeyType = KeyTypeFrostUser
+	key.EncryptedNsec = ""
+	key.EncryptionMethod = "vault"
+	m.putKey(key)
+	delete(m.keyPrevCiphertext, share.KeyID)
 	return nil
 }

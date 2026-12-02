@@ -3250,3 +3250,68 @@ func (ps *PostgresStorage) CleanExpiredLightningChallenges(ctx context.Context) 
 	_, err := ps.db.ExecContext(ctx, `DELETE FROM signer_lightning_challenges WHERE expires_at <= NOW()`)
 	return err
 }
+
+// CompleteFrostMigration: see the Storage interface. The key row is updated
+// first, conditionally on key_type = local, which also takes its row lock, so
+// two migrations of one key serialize here and the second finds 0 rows.
+func (ps *PostgresStorage) CompleteFrostMigration(ctx context.Context, share *FrostUserShare) error {
+	now := time.Now()
+	if share.CreatedAt.IsZero() {
+		share.CreatedAt = now
+	}
+	share.UpdatedAt = now
+
+	tx, err := ps.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE signer_keys SET key_type = $1, encrypted_nsec = '', encryption_method = 'vault', encrypted_nsec_prev = NULL
+		WHERE id = $2 AND key_type = $3`,
+		KeyTypeFrostUser, share.KeyID, KeyTypeLocal)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		var one int
+		switch err := tx.QueryRowContext(ctx, `SELECT 1 FROM signer_keys WHERE id = $1`, share.KeyID).Scan(&one); {
+		case err == sql.ErrNoRows:
+			return ErrKeyNotFound
+		case err != nil:
+			return err
+		}
+		return ErrFrostMigrationConflict
+	}
+
+	var one int
+	switch err := tx.QueryRowContext(ctx, `SELECT 1 FROM signer_frost_user_shares WHERE key_id = $1`, share.KeyID).Scan(&one); {
+	case err == nil:
+		return ErrFrostMigrationConflict
+	case err != sql.ErrNoRows:
+		return err
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO signer_frost_user_shares
+			(id, key_id, owner_id, share_index, encrypted_share, verification_share,
+			 threshold, total_shares, rotation_generation, created_at, updated_at,
+			 encrypted_user_share_at_dkg, user_verification_share)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+		share.ID, share.KeyID, share.OwnerID, share.ShareIndex,
+		share.EncryptedShare, share.VerificationShare,
+		share.Threshold, share.TotalShares, share.RotationGeneration,
+		share.CreatedAt, share.UpdatedAt,
+		share.EncryptedUserShareAtDkg, nullString(share.UserVerificationShareHex)); err != nil {
+		if isDuplicateError(err) {
+			return ErrFrostUserShareExists
+		}
+		return err
+	}
+	return tx.Commit()
+}
