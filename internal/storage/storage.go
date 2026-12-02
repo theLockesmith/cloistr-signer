@@ -878,6 +878,27 @@ func NewMemoryStorage() *MemoryStorage {
 	}
 }
 
+// cloneKey returns a copy of k that shares no mutable memory with it.
+// MemoryStorage keeps its own copies and hands out copies, as the SQL
+// backends do: a caller reading a key must never see it change under it
+// when another request rewraps or updates the stored row.
+func cloneKey(k *Key) *Key {
+	c := *k
+	if k.Relays != nil {
+		c.Relays = append([]string(nil), k.Relays...)
+	}
+	return &c
+}
+
+// putKey stores k (already a private copy) under all three indexes.
+func (m *MemoryStorage) putKey(k *Key) {
+	m.keys[k.ID] = k
+	m.keysByPubkey[k.Pubkey] = k
+	if k.Name != "" {
+		m.keysByName[k.Name] = k
+	}
+}
+
 func (m *MemoryStorage) CreateKey(ctx context.Context, key *Key) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -889,11 +910,7 @@ func (m *MemoryStorage) CreateKey(ctx context.Context, key *Key) error {
 		return ErrKeyExists
 	}
 
-	m.keys[key.ID] = key
-	m.keysByPubkey[key.Pubkey] = key
-	if key.Name != "" {
-		m.keysByName[key.Name] = key
-	}
+	m.putKey(cloneKey(key))
 	return nil
 }
 
@@ -905,7 +922,7 @@ func (m *MemoryStorage) GetKey(ctx context.Context, id string) (*Key, error) {
 	if !exists {
 		return nil, ErrKeyNotFound
 	}
-	return key, nil
+	return cloneKey(key), nil
 }
 
 func (m *MemoryStorage) GetKeyByPubkey(ctx context.Context, pubkey string) (*Key, error) {
@@ -916,7 +933,7 @@ func (m *MemoryStorage) GetKeyByPubkey(ctx context.Context, pubkey string) (*Key
 	if !exists {
 		return nil, ErrKeyNotFound
 	}
-	return key, nil
+	return cloneKey(key), nil
 }
 
 func (m *MemoryStorage) GetKeyByName(ctx context.Context, name string) (*Key, error) {
@@ -927,7 +944,7 @@ func (m *MemoryStorage) GetKeyByName(ctx context.Context, name string) (*Key, er
 	if !exists {
 		return nil, ErrKeyNotFound
 	}
-	return key, nil
+	return cloneKey(key), nil
 }
 
 func (m *MemoryStorage) ListKeys(ctx context.Context, ownerID string) ([]*Key, error) {
@@ -937,7 +954,7 @@ func (m *MemoryStorage) ListKeys(ctx context.Context, ownerID string) ([]*Key, e
 	keys := make([]*Key, 0)
 	for _, key := range m.keys {
 		if key.OwnerID == ownerID {
-			keys = append(keys, key)
+			keys = append(keys, cloneKey(key))
 		}
 	}
 	return keys, nil
@@ -949,7 +966,7 @@ func (m *MemoryStorage) ListAllKeys(ctx context.Context) ([]*Key, error) {
 
 	keys := make([]*Key, 0, len(m.keys))
 	for _, key := range m.keys {
-		keys = append(keys, key)
+		keys = append(keys, cloneKey(key))
 	}
 	return keys, nil
 }
@@ -964,18 +981,14 @@ func (m *MemoryStorage) UpdateKey(ctx context.Context, key *Key) error {
 	}
 
 	// Handle name change
-	if existing.Name != key.Name {
-		if existing.Name != "" {
-			delete(m.keysByName, existing.Name)
-		}
-		if key.Name != "" {
-			m.keysByName[key.Name] = key
-		}
+	if existing.Name != key.Name && existing.Name != "" {
+		delete(m.keysByName, existing.Name)
 	}
 
-	key.SingleGrant = existing.SingleGrant // set at creation only
-	m.keys[key.ID] = key
-	m.keysByPubkey[key.Pubkey] = key
+	stored := cloneKey(key)
+	stored.SingleGrant = existing.SingleGrant // set at creation only
+	stored.IsPrimary = existing.IsPrimary     // SetPrimaryKey only, as in the SQL backends
+	m.putKey(stored)
 	return nil
 }
 
@@ -983,13 +996,15 @@ func (m *MemoryStorage) UpdateKeyEncryption(ctx context.Context, keyID, encrypte
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	key, exists := m.keys[keyID]
+	existing, exists := m.keys[keyID]
 	if !exists {
 		return ErrKeyNotFound
 	}
 
+	key := cloneKey(existing)
 	key.EncryptedNsec = encryptedNsec
 	key.EncryptionMethod = encryptionMethod
+	m.putKey(key)
 	delete(m.keyPrevCiphertext, keyID)
 	return nil
 }
@@ -998,19 +1013,21 @@ func (m *MemoryStorage) RewrapKeyCiphertext(ctx context.Context, keyID, expected
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	key, exists := m.keys[keyID]
+	existing, exists := m.keys[keyID]
 	if !exists {
 		return ErrKeyNotFound
 	}
-	if key.EncryptedNsec != expectedOld {
+	if existing.EncryptedNsec != expectedOld {
 		return ErrCiphertextChanged
 	}
 	if m.keyPrevCiphertext == nil {
 		m.keyPrevCiphertext = make(map[string]string)
 	}
 	m.keyPrevCiphertext[keyID] = expectedOld
+	key := cloneKey(existing)
 	key.EncryptedNsec = newCiphertext
 	key.EncryptionMethod = encryptionMethod
+	m.putKey(key) // a new struct: copies already handed out never change
 	return nil
 }
 
@@ -1055,8 +1072,10 @@ func (m *MemoryStorage) SetPrimaryKey(ctx context.Context, ownerID, keyID string
 		return ErrKeyNotFound
 	}
 	for _, k := range m.keys {
-		if k.OwnerID == ownerID {
-			k.IsPrimary = k.ID == keyID
+		if k.OwnerID == ownerID && k.IsPrimary != (k.ID == keyID) {
+			c := cloneKey(k)
+			c.IsPrimary = k.ID == keyID
+			m.putKey(c)
 		}
 	}
 	return nil
