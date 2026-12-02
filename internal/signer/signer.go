@@ -345,7 +345,10 @@ func (s *Signer) refreshSubscription() {
 		subCtx, cancel := context.WithCancel(s.ctx)
 		s.subCancels[pubkey] = cancel
 
-		// Get or create per-key relay client (will connect and be ready for auth)
+		// Get or create per-key relay client. Its connections open in the
+		// background, paced to stay under the relays' per-IP connection
+		// limits, so this loop (which holds subLock) never waits on a
+		// handshake; the subscription starts once the initial connect is done.
 		relays := keyRelaysCopy[pubkey]
 		keyClient := s.keyRelayManager.GetClient(s.ctx, pubkey, privateKey, relays)
 
@@ -355,10 +358,15 @@ func (s *Signer) refreshSubscription() {
 			Tags:  nostr.TagMap{"p": []string{pubkey}},
 		}}
 
-		slog.Info("starting per-key authenticated subscription", "pubkey", pubkey[:16]+"...", "relays", len(keyClient.GetConnectedRelays()))
-
 		// Subscribe with authentication (required for HAVEN inbox access)
-		go keyClient.SubscribeWithAuth(subCtx, filters, s.handleEventWithRelay)
+		go func(pubkey string) {
+			keyClient.WaitReady(subCtx)
+			if subCtx.Err() != nil {
+				return
+			}
+			slog.Info("starting per-key authenticated subscription", "pubkey", pubkey[:16]+"...", "relays", len(keyClient.GetConnectedRelays()))
+			keyClient.SubscribeWithAuth(subCtx, filters, s.handleEventWithRelay)
+		}(pubkey)
 	}
 
 	// For FROST keys, we still need to receive events but don't have the private key here
