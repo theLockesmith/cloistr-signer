@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -228,6 +229,11 @@ func TestHandler_processCommand_CreateKey(t *testing.T) {
 	store := storage.NewMemoryStorage()
 	keyCreator := newMockKeyCreator()
 	handler := New(&config.Config{}, store, nil, nil, keyCreator, newMockRequestHandler())
+	enc, err := crypto.NewEncryptor(strings.Repeat("ab", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler.SetEncryptor(enc)
 
 	ctx := context.Background()
 
@@ -248,6 +254,17 @@ func TestHandler_processCommand_CreateKey(t *testing.T) {
 	// Verify key was registered with key creator
 	if len(keyCreator.registeredKeys) != 1 {
 		t.Error("key should be registered with key creator")
+	}
+
+	// Stored encrypted, and it decrypts to the key the signer registered.
+	if len(keys) == 1 {
+		if !crypto.IsEncrypted(keys[0].EncryptedNsec) {
+			t.Fatal("create_key stored the nsec in plaintext")
+		}
+		nsec, err := enc.Decrypt(keys[0].EncryptedNsec)
+		if err != nil || nsec != keyCreator.registeredKeys[keys[0].Pubkey] {
+			t.Error("stored nsec does not decrypt to the registered key")
+		}
 	}
 }
 
@@ -584,5 +601,31 @@ func TestAdminResponse(t *testing.T) {
 	}
 	if resp.Message != "Operation completed" {
 		t.Errorf("Message = %q, want %q", resp.Message, "Operation completed")
+	}
+}
+
+// H1: create_key wrote the raw nsec into signer_keys. With no encryptor it must
+// refuse and store nothing.
+func TestHandler_CreateKey_NoEncryptorRefusesPlaintext(t *testing.T) {
+	store := storage.NewMemoryStorage()
+	keyCreator := newMockKeyCreator()
+	handler := New(&config.Config{}, store, nil, nil, keyCreator, newMockRequestHandler())
+
+	ctx := context.Background()
+	response := handler.processCommand(ctx, "create_key Plain")
+	if strings.Contains(response, "Key Created") {
+		t.Error("create_key succeeded with no encryptor")
+	}
+	keys, _ := store.ListAllKeys(ctx)
+	for _, k := range keys {
+		if !crypto.IsEncrypted(k.EncryptedNsec) {
+			t.Fatalf("plaintext nsec stored for key %s", k.ID)
+		}
+	}
+	if len(keys) != 0 {
+		t.Errorf("%d key(s) stored with no encryptor", len(keys))
+	}
+	if len(keyCreator.registeredKeys) != 0 {
+		t.Error("key registered with the signer despite the refusal")
 	}
 }

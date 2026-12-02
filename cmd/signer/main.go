@@ -331,6 +331,7 @@ func main() {
 
 	// Initialize admin handler for DM-based management
 	adminHandler := admin.New(cfg, store, relayClient, relayPrefsClient, nip46Signer, nip46Signer)
+	adminHandler.SetEncryptor(encryptor)
 
 	// Set the admin communication key using signer identity
 	// One service identity, shared by everything the service itself authors.

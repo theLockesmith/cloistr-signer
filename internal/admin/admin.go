@@ -11,6 +11,7 @@ import (
 	"github.com/nbd-wtf/go-nostr/nip04"
 	"git.aegis-hq.xyz/coldforge/cloistr-common/relayprefs"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
 	relay "git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nostr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
@@ -39,8 +40,9 @@ type Handler struct {
 	relayPrefs   *relayprefs.Client // Relay preferences for admin DM delivery
 	keyCreator   KeyCreator
 	reqHandler   RequestHandler
-	signerPubkey string // The pubkey to use for sending DMs
-	signerPriv   string // The private key for signing/encrypting
+	signerPubkey string            // The pubkey to use for sending DMs
+	signerPriv   string            // The private key for signing/encrypting
+	encryptor    *crypto.Encryptor // at-rest encryption for created keys; nil = create_key refuses
 }
 
 // New creates a new admin handler
@@ -53,6 +55,12 @@ func New(cfg *config.Config, store storage.Storage, relayClient *relay.Client, r
 		keyCreator:  keyCreator,
 		reqHandler:  reqHandler,
 	}
+}
+
+// SetEncryptor sets the at-rest encryptor used for keys created by command.
+// Without one, create_key refuses: a key is never stored in plaintext.
+func (h *Handler) SetEncryptor(enc *crypto.Encryptor) {
+	h.encryptor = enc
 }
 
 // SetSignerKey sets the key to use for admin communications
@@ -374,6 +382,11 @@ Permissions: %d clients authorized`,
 }
 
 func (h *Handler) cmdCreateKey(ctx context.Context, name string) string {
+	if h.encryptor == nil {
+		slog.Error("admin create_key refused: no encryptor; a key is never stored unencrypted")
+		return "Error creating key: key encryption is not available"
+	}
+
 	// Generate new keypair
 	privateKey := nostr.GeneratePrivateKey()
 	pubkey, err := nostr.GetPublicKey(privateKey)
@@ -381,11 +394,19 @@ func (h *Handler) cmdCreateKey(ctx context.Context, name string) string {
 		return fmt.Sprintf("Error generating key: %v", err)
 	}
 
+	// Server-held key, as the API create path does when no Vault session
+	// exists (an admin DM has none).
+	encryptedNsec, err := h.encryptor.Encrypt(privateKey)
+	if err != nil {
+		slog.Error("admin create_key: encrypt failed", "error", err)
+		return "Error creating key: encryption failed"
+	}
+
 	key := &storage.Key{
 		ID:            pubkey[:16],
 		Name:          name,
 		Pubkey:        pubkey,
-		EncryptedNsec: privateKey, // TODO: Encrypt with Vault
+		EncryptedNsec: encryptedNsec,
 		CreatedAt:     time.Now(),
 	}
 
