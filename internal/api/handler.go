@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"git.aegis-hq.xyz/coldforge/cloistr-common/buildinfo"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/audit"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/auth"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/bunker"
@@ -320,6 +321,11 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/health", h.handleHealth)
 	mux.HandleFunc("/health/live", h.handleLive)
 	mux.HandleFunc("/health/ready", h.handleReady)
+
+	// Build identity (commit, ref, pipeline, builtAt), public and uncached, so
+	// a deploy can be checked against the pipeline that built it. An exact
+	// path, so it wins over the web UI's "/" catch-all.
+	mux.Handle("/version.json", buildinfo.Handler())
 
 	// Key management. The /api/v1/keys/ handler is registered below with a
 	// wrapper that also handles the P7 Path A migration path.

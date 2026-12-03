@@ -44,9 +44,20 @@ RUN go mod download
 COPY . .
 COPY --from=ui /src/internal/web/dist ./internal/web/dist
 
+# Build identity for GET /version.json, passed as build-args by the shared CI
+# template. .git is excluded from the context (.dockerignore), so these are the
+# only source: without them `ldflags -require` fails the build rather than
+# shipping a binary that reports "unknown". LDF is assigned on its own first
+# so that failure stops the RUN (inside -ldflags "$(...)" it would be ignored).
+ARG CI_COMMIT_SHA
+ARG CI_COMMIT_REF_NAME
+ARG CI_PIPELINE_ID
+
 # Build signer and migrate binaries
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /signer ./cmd/signer
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /migrate ./cmd/migrate
+RUN LDF=$(go run git.aegis-hq.xyz/coldforge/cloistr-common/buildinfo/ldflags -require) \
+ && CGO_ENABLED=0 GOOS=linux go build -ldflags "-w -s $LDF" -o /signer ./cmd/signer
+RUN LDF=$(go run git.aegis-hq.xyz/coldforge/cloistr-common/buildinfo/ldflags -require) \
+ && CGO_ENABLED=0 GOOS=linux go build -ldflags "-w -s $LDF" -o /migrate ./cmd/migrate
 
 # Runtime stage
 FROM alpine:3.24
