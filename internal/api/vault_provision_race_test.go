@@ -26,6 +26,9 @@ type statefulVault struct {
 	mu      sync.Mutex
 	objs    map[string]bool // "userpass/<id>", "policy/<name>", "transit/<name>"
 	creates int             // object creations, all kinds
+	// failUserpassCreate makes creating a userpass login fail (500), the last
+	// step of ProvisionUser, after the transit key and policy are written.
+	failUserpassCreate bool
 	// beforeTransitCreate, if set, runs (unlocked) before a transit key is
 	// created: the first write ProvisionUser makes.
 	beforeTransitCreate func()
@@ -71,6 +74,8 @@ func (v *statefulVault) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"auth": map[string]interface{}{"client_token": "user-token", "lease_duration": 3600, "renewable": true}})
+	case strings.HasPrefix(p, "auth/userpass/users/") && r.Method != http.MethodDelete && v.failUserpassCreate:
+		w.WriteHeader(http.StatusInternalServerError)
 	case strings.HasPrefix(p, "auth/userpass/users/"):
 		v.set("userpass/"+strings.TrimPrefix(p, "auth/userpass/users/"), r.Method != http.MethodDelete)
 		w.WriteHeader(http.StatusNoContent)
@@ -171,6 +176,38 @@ func TestVaultProvision_AccountDeletedMidProvisionLeavesNoVaultObjects(t *testin
 
 	if left := fv.left(); len(left) != 0 {
 		t.Fatalf("Vault objects left for a deleted account: %v", left)
+	}
+}
+
+// A provision that fails partway, after the account was deleted, must still
+// remove what it did write (here the transit key and policy).
+func TestVaultProvision_PartialProvisionAfterDeletionLeavesNoVaultObjects(t *testing.T) {
+	h, _, fv := provisionRaceFixture(t)
+	fv.set("userpass/"+testUserIDSess, false)
+	fv.failUserpassCreate = true
+
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	fv.beforeTransitCreate = func() { once.Do(func() { close(started); <-release }) }
+
+	done := make(chan struct{})
+	go func() {
+		h.populateVaultTokenAsync(raceSession, testUserIDSess, "ssotest", "pw-12345678")
+		close(done)
+	}()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("background sign-in never began provisioning")
+	}
+	if _, err := h.deleteAccount(context.Background(), testUserIDSess); err != nil {
+		t.Fatalf("deleteAccount: %v", err)
+	}
+	close(release)
+	<-done
+
+	if left := fv.left(); len(left) != 0 {
+		t.Fatalf("Vault objects left by a failed provision for a deleted account: %v", left)
 	}
 }
 

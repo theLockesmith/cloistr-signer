@@ -166,15 +166,18 @@ func (h *Handler) populateVaultTokenAsync(sessionID, userID, username, password 
 			return
 		}
 		slog.Info("async vault auth failed, attempting to provision", "user_id", userID, "error", err)
-		if provisionErr := h.vaultClient.ProvisionUser(ctx, userID, username, password); provisionErr != nil {
-			slog.Warn("async provision vault user failed", "error", provisionErr, "user_id", userID)
+		provisionErr := h.vaultClient.ProvisionUser(ctx, userID, username, password)
+		// Re-check even when provisioning failed: it may have written some
+		// objects before failing. Own context, since ctx may be what expired.
+		rctx, rcancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer rcancel()
+		if h.accountGone(rctx, userID) {
+			slog.Warn("account deleted while its Vault login was provisioned; removing it", "user_id", userID, "provision_error", provisionErr)
+			h.deleteUserVaultObjects(rctx, userID)
 			return
 		}
-		if h.accountGone(ctx, userID) {
-			slog.Warn("account deleted while its Vault login was provisioned; removing it", "user_id", userID)
-			rctx, rcancel := context.WithTimeout(context.Background(), 60*time.Second)
-			defer rcancel()
-			h.deleteUserVaultObjects(rctx, userID)
+		if provisionErr != nil {
+			slog.Warn("async provision vault user failed", "error", provisionErr, "user_id", userID)
 			return
 		}
 		vaultAuth, err = h.vaultClient.AuthenticateUserpass(ctx, userID, password)
