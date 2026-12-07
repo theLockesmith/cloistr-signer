@@ -41,6 +41,29 @@ type accountVault interface {
 	DeleteTransitKey(ctx context.Context, name string) error
 }
 
+// Account deletion makes a run of Vault and database calls. Under a slow Vault
+// one took 29 s in production (2026-12-07), past the server's 15 s
+// WriteTimeout: the deletion completed, but net/http then dropped the
+// connection unanswered and the proxy answered the caller with a 502. So the
+// deletion handlers set their own write deadline, and bound the work inside it
+// so a reply (done, or "try again") is always written.
+var (
+	accountDeleteTimeout     = 90 * time.Second // the deletion's whole budget
+	accountDeleteWriteMargin = 10 * time.Second // time left after it to write the reply
+)
+
+// boundAccountDelete gives a deletion request its write deadline and returns
+// the context the deletion runs under. If the deadline cannot be set (a
+// ResponseWriter wrapper without Unwrap), it logs and carries on: the request
+// then falls back to the server's WriteTimeout, as before.
+func boundAccountDelete(w http.ResponseWriter, r *http.Request) (context.Context, context.CancelFunc) {
+	deadline := time.Now().Add(accountDeleteTimeout + accountDeleteWriteMargin)
+	if err := http.NewResponseController(w).SetWriteDeadline(deadline); err != nil {
+		slog.Warn("account deletion: cannot extend the write deadline", "error", err)
+	}
+	return context.WithTimeout(r.Context(), accountDeleteTimeout)
+}
+
 // retainedSweepEvery is how often the server retries retained deletions.
 const retainedSweepEvery = time.Hour
 
@@ -191,6 +214,8 @@ type selfDeleteRequest struct {
 // password (counted toward lockout), the MFA code when MFA is enabled, and a
 // typed confirmation equal to the username.
 func (h *Handler) handleSelfDelete(w http.ResponseWriter, r *http.Request, claims *auth.JWTClaims) {
+	ctx, cancel := boundAccountDelete(w, r)
+	defer cancel()
 	var req selfDeleteRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		h.errorResponse(w, http.StatusBadRequest, "invalid request body")
@@ -201,7 +226,7 @@ func (h *Handler) handleSelfDelete(w http.ResponseWriter, r *http.Request, claim
 		return
 	}
 
-	res, err := h.deleteAccount(r.Context(), user.ID)
+	res, err := h.deleteAccount(ctx, user.ID)
 	if err != nil {
 		slog.Error("self-service account deletion incomplete", "user_id", user.ID, "error", err)
 		h.errorResponse(w, http.StatusInternalServerError, "account deletion did not complete; please try again")
@@ -212,6 +237,8 @@ func (h *Handler) handleSelfDelete(w http.ResponseWriter, r *http.Request, claim
 
 // handleAdminDeleteUser deletes another user's account (admin only).
 func (h *Handler) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request, userID string) {
+	ctx, cancel := boundAccountDelete(w, r)
+	defer cancel()
 	claims, err := h.validateAuthHeader(r)
 	if err != nil {
 		h.errorResponse(w, http.StatusUnauthorized, "unauthorized")
@@ -225,7 +252,7 @@ func (h *Handler) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request, 
 		h.errorResponse(w, http.StatusNotFound, "user not found")
 		return
 	}
-	res, err := h.deleteAccount(r.Context(), userID)
+	res, err := h.deleteAccount(ctx, userID)
 	if err != nil {
 		slog.Error("admin account deletion incomplete", "user_id", userID, "admin", claims.UserID, "error", err)
 		h.errorResponse(w, http.StatusInternalServerError, "account deletion did not complete; please try again")

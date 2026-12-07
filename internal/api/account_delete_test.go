@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/pquerna/otp/totp"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/auth"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/metrics"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -20,10 +22,29 @@ import (
 type fakeAccountVault struct {
 	calls []string
 	fail  map[string]error
+	slow  map[string]time.Duration // step -> how long Vault takes to answer
 }
 
-func (f *fakeAccountVault) DeleteUserpassAccount(_ context.Context, username string) error {
+// wait simulates a slow Vault: it answers after slow[step], or gives up when
+// the caller's context ends, as the real client does.
+func (f *fakeAccountVault) wait(ctx context.Context, step string) error {
+	d := f.slow[step]
+	if d == 0 {
+		return nil
+	}
+	select {
+	case <-time.After(d):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (f *fakeAccountVault) DeleteUserpassAccount(ctx context.Context, username string) error {
 	f.calls = append(f.calls, "userpass:"+username)
+	if err := f.wait(ctx, "userpass"); err != nil {
+		return err
+	}
 	return f.fail["userpass"]
 }
 
@@ -32,8 +53,11 @@ func (f *fakeAccountVault) DeletePolicy(_ context.Context, name string) error {
 	return f.fail["policy"]
 }
 
-func (f *fakeAccountVault) DeleteTransitKey(_ context.Context, name string) error {
+func (f *fakeAccountVault) DeleteTransitKey(ctx context.Context, name string) error {
 	f.calls = append(f.calls, "transit:"+name)
+	if err := f.wait(ctx, "transit"); err != nil {
+		return err
+	}
 	return f.fail["transit"]
 }
 
@@ -96,7 +120,7 @@ func deletionFixture(t *testing.T) (*Handler, *failingStore, *fakeAccountVault, 
 
 	fs := &failingStore{Storage: mem, fail: map[string]error{}}
 	h.storage = fs
-	fv := &fakeAccountVault{fail: map[string]error{}}
+	fv := &fakeAccountVault{fail: map[string]error{}, slow: map[string]time.Duration{}}
 	h.accountVault = fv
 	return h, fs, fv, key
 }
@@ -388,6 +412,78 @@ func TestSelfDelete_Success(t *testing.T) {
 	assertAccountGone(t, h, key)
 }
 
+// selfDeleteOverHTTP sends the self-delete through a real HTTP server wrapped
+// in the metrics middleware, as in production, whose WriteTimeout is
+// writeTimeout. httptest.ResponseRecorder cannot show this failure: it is the
+// server dropping the connection once WriteTimeout has passed.
+func selfDeleteOverHTTP(t *testing.T, h *Handler, writeTimeout time.Duration) (*http.Response, []byte, error) {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(metrics.Middleware(http.HandlerFunc(h.handleUserMe)))
+	srv.Config.WriteTimeout = writeTimeout
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	b, _ := json.Marshal(map[string]string{"password": delPassword, "confirm": "ssotest"})
+	req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/v1/users/me", bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer "+makeSessionToken(t, h, testUserIDSess))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	return resp, body, err
+}
+
+// Production 2026-12-07: a self-delete took 29 s under a slow Vault, past the
+// server's 15 s WriteTimeout. The account was deleted, but net/http dropped the
+// connection unanswered and the caller got a 502 from the proxy.
+func TestSelfDelete_SlowerThanServerWriteTimeoutStillAnswers(t *testing.T) {
+	h, _, fv, key := deletionFixture(t)
+	fv.slow["transit"] = 400 * time.Millisecond
+
+	resp, body, err := selfDeleteOverHTTP(t, h, 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("no reply to a successful deletion (the proxy turns this into a 502): %v", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body %s", resp.StatusCode, body)
+	}
+	var got map[string]interface{}
+	_ = json.Unmarshal(body, &got)
+	if got["deleted"] != true {
+		t.Errorf("response = %s, want deleted=true", body)
+	}
+	assertAccountGone(t, h, key)
+}
+
+// A Vault that never answers must not hold the request open until the server
+// drops it: the deletion gives up inside its budget and says so, and the
+// account is left whole for a retry.
+func TestSelfDelete_HungVaultGetsRetryReplyNotDroppedConnection(t *testing.T) {
+	h, _, fv, _ := deletionFixture(t)
+	fv.slow["userpass"] = time.Minute
+	oldTimeout, oldMargin := accountDeleteTimeout, accountDeleteWriteMargin
+	accountDeleteTimeout, accountDeleteWriteMargin = 300*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { accountDeleteTimeout, accountDeleteWriteMargin = oldTimeout, oldMargin })
+
+	start := time.Now()
+	resp, body, err := selfDeleteOverHTTP(t, h, 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("no reply when Vault hangs: %v", err)
+	}
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500; body %s", resp.StatusCode, body)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("reply took %v; the deletion budget was not applied", took)
+	}
+	if _, err := h.storage.GetUser(context.Background(), testUserIDSess); err != nil {
+		t.Errorf("account must survive an aborted deletion for a retry: %v", err)
+	}
+}
+
 // --- admin endpoint ---
 
 func adminDelete(t *testing.T, h *Handler, asUserID string) *httptest.ResponseRecorder {
@@ -418,6 +514,32 @@ func TestAdminDelete_DeletesUser(t *testing.T) {
 	}
 	if rr := adminDelete(t, h, "admin-1"); rr.Code != http.StatusOK {
 		t.Fatalf("status = %d, body %s", rr.Code, rr.Body.String())
+	}
+	assertAccountGone(t, h, key)
+}
+
+// The admin deletion runs the same slow path and needs the same deadline.
+func TestAdminDelete_SlowerThanServerWriteTimeoutStillAnswers(t *testing.T) {
+	h, _, fv, key := deletionFixture(t)
+	fv.slow["transit"] = 400 * time.Millisecond
+	admin := &storage.User{ID: "admin-1", Username: "boss", PasswordHash: "x", Role: "admin", CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	if err := h.storage.CreateUser(context.Background(), admin); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(metrics.Middleware(http.HandlerFunc(h.handleAdminUserByPubkey)))
+	srv.Config.WriteTimeout = 100 * time.Millisecond
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/v1/admin/users/"+testUserIDSess, nil)
+	req.Header.Set("Authorization", "Bearer "+makeSessionToken(t, h, "admin-1"))
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("no reply to a successful admin deletion: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
 	assertAccountGone(t, h, key)
 }
