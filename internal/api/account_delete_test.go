@@ -132,7 +132,11 @@ func TestDeleteAccount_RemovesEverythingInOrder(t *testing.T) {
 		t.Errorf("retained = %v, want none", res.Retained)
 	}
 	assertAccountGone(t, h, key)
+	// Login and policy go before the row (step 2) and again after it (step
+	// 4), in case a sign-in re-provisioned them in between.
 	want := []string{
+		"userpass:" + testUserIDSess,
+		"policy:cloistr-user-" + testUserIDSess,
 		"userpass:" + testUserIDSess,
 		"policy:cloistr-user-" + testUserIDSess,
 		"transit:cloistr-user-" + testUserIDSess,

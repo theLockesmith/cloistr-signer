@@ -155,9 +155,26 @@ func (h *Handler) populateVaultTokenAsync(sessionID, userID, username, password 
 			slog.Warn("async vault auth kept timing out after retries; leaving session token empty", "user_id", userID)
 			return
 		}
+		// A missing userpass login is also what an account being deleted
+		// looks like. Never provision for an account that is gone, and check
+		// again afterwards: if the deletion removed the row meanwhile, undo
+		// what was provisioned. The deletion repeats its Vault deletions after
+		// removing the row, so every ordering of the two ends with nothing
+		// left (see deleteAccount).
+		if h.accountGone(ctx, userID) {
+			slog.Info("async vault auth failed for a deleted account; not provisioning", "user_id", userID)
+			return
+		}
 		slog.Info("async vault auth failed, attempting to provision", "user_id", userID, "error", err)
 		if provisionErr := h.vaultClient.ProvisionUser(ctx, userID, username, password); provisionErr != nil {
 			slog.Warn("async provision vault user failed", "error", provisionErr, "user_id", userID)
+			return
+		}
+		if h.accountGone(ctx, userID) {
+			slog.Warn("account deleted while its Vault login was provisioned; removing it", "user_id", userID)
+			rctx, rcancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer rcancel()
+			h.deleteUserVaultObjects(rctx, userID)
 			return
 		}
 		vaultAuth, err = h.vaultClient.AuthenticateUserpass(ctx, userID, password)
