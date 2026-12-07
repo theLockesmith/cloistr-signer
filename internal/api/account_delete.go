@@ -142,22 +142,61 @@ func (h *Handler) deleteAccount(ctx context.Context, userID string) (accountDele
 		return res, fmt.Errorf("delete account: %w", err)
 	}
 
-	// 4. Transit key: best effort, retained for the sweep on failure.
+	// 4. The transit key, plus the login and policy again: a sign-in's
+	// background Vault login that saw step 2's missing login may have
+	// re-provisioned them before step 3 (it re-checks the row only after
+	// provisioning). Best effort, retained for the sweep on failure.
 	if h.accountVault != nil {
-		obj := transitObject(userID)
-		if err := h.accountVault.DeleteTransitKey(ctx, vault.UserTransitKeyName(userID)); err != nil {
-			slog.Warn("account deleted; vault transit key retained for retry", "user_id", userID, "error", err)
-			if rerr := h.storage.RecordRetainedDeletion(ctx, userID, obj, err.Error()); rerr != nil {
-				slog.Error("failed to record retained deletion", "user_id", userID, "object", obj, "error", rerr)
-			}
-			res.Retained = append(res.Retained, obj)
-		} else {
-			_ = h.storage.ClearRetainedDeletion(ctx, userID, obj)
-		}
+		res.Retained = h.deleteUserVaultObjects(ctx, userID)
 	}
 
 	slog.Info("account deleted", "user_id", userID, "keys", len(keys), "retained", len(res.Retained))
 	return res, nil
+}
+
+// userVaultObject is one Vault object that belongs to an account.
+type userVaultObject struct {
+	path string // as recorded in retained deletions
+	del  func(context.Context) error
+}
+
+// userVaultObjects lists an account's Vault objects in deletion order.
+func (h *Handler) userVaultObjects(userID string) []userVaultObject {
+	v := h.accountVault
+	return []userVaultObject{
+		{"auth/userpass/users/" + userID, func(ctx context.Context) error { return v.DeleteUserpassAccount(ctx, userID) }},
+		{"sys/policies/acl/" + vault.UserPolicyName(userID), func(ctx context.Context) error { return v.DeletePolicy(ctx, vault.UserPolicyName(userID)) }},
+		{transitObject(userID), func(ctx context.Context) error { return v.DeleteTransitKey(ctx, vault.UserTransitKeyName(userID)) }},
+	}
+}
+
+// deleteUserVaultObjects deletes every Vault object of an account that no
+// longer exists, best effort: a failure is recorded as a retained deletion for
+// the sweep and returned. Every delete is idempotent (a missing object is not
+// an error).
+func (h *Handler) deleteUserVaultObjects(ctx context.Context, userID string) (retained []string) {
+	if h.accountVault == nil {
+		return nil
+	}
+	for _, o := range h.userVaultObjects(userID) {
+		if err := o.del(ctx); err != nil {
+			slog.Warn("account deleted; vault object retained for retry", "user_id", userID, "object", o.path, "error", err)
+			if rerr := h.storage.RecordRetainedDeletion(ctx, userID, o.path, err.Error()); rerr != nil {
+				slog.Error("failed to record retained deletion", "user_id", userID, "object", o.path, "error", rerr)
+			}
+			retained = append(retained, o.path)
+			continue
+		}
+		_ = h.storage.ClearRetainedDeletion(ctx, userID, o.path)
+	}
+	return retained
+}
+
+// accountGone reports whether the account is certainly deleted. A storage
+// error is not "gone": the caller then proceeds as before.
+func (h *Handler) accountGone(ctx context.Context, userID string) bool {
+	_, err := h.storage.GetUser(ctx, userID)
+	return errors.Is(err, storage.ErrUserNotFound)
 }
 
 // sweepRetainedDeletions retries every retained deletion and returns how many
@@ -173,16 +212,18 @@ func (h *Handler) sweepRetainedDeletions(ctx context.Context) int {
 	}
 	cleared := 0
 	for _, r := range pending {
-		if r.Object != transitObject(r.UserID) {
-			continue
-		}
-		if err := h.accountVault.DeleteTransitKey(ctx, vault.UserTransitKeyName(r.UserID)); err != nil {
-			_ = h.storage.RecordRetainedDeletion(ctx, r.UserID, r.Object, err.Error())
-			continue
-		}
-		if err := h.storage.ClearRetainedDeletion(ctx, r.UserID, r.Object); err == nil {
-			cleared++
-			slog.Info("retained deletion completed", "user_id", r.UserID, "object", r.Object)
+		for _, o := range h.userVaultObjects(r.UserID) {
+			if o.path != r.Object {
+				continue
+			}
+			if err := o.del(ctx); err != nil {
+				_ = h.storage.RecordRetainedDeletion(ctx, r.UserID, r.Object, err.Error())
+				break
+			}
+			if err := h.storage.ClearRetainedDeletion(ctx, r.UserID, r.Object); err == nil {
+				cleared++
+				slog.Info("retained deletion completed", "user_id", r.UserID, "object", r.Object)
+			}
 		}
 	}
 	return cleared
