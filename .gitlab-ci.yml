@@ -1,6 +1,7 @@
 stages:
   - test
   - build
+  - smoke
 
 include:
   - project: 'coldforge/ci-templates'
@@ -12,6 +13,9 @@ include:
   - project: 'coldforge/ci-templates'
     ref: main
     file: '/templates/kaniko-build.yml'
+  - project: 'coldforge/ci-templates'
+    ref: main
+    file: '/templates/frontend-smoke.yml'
 
 .go-cache: &go-cache
   cache:
@@ -31,6 +35,42 @@ include:
 build:
   extends: .kaniko-build
   stage: build
+
+# Loads the page of the image `build` just pushed in real Chromium and fails if
+# it does not start (ci/smoke.cjs says why it replaces the template's script).
+# Runs in merge request and default-branch pipelines (rules from the template).
+#
+# The signer runs alone: memory storage, no Vault, no cache. Every address is
+# the job's own, a closed port or a reserved .test name. RELAYS and
+# LNURL_AUTH_DOMAIN must stay set: their defaults in internal/config are
+# production hosts. The two keys are throwaway values for an empty store.
+smoke-test:
+  extends: .smoke-test
+  needs: ["build"]
+  variables:
+    SMOKE_URL: "http://appundertest:7777"
+  services:
+    - name: "$SMOKE_IMAGE"
+      alias: appundertest
+      variables:
+        STORAGE_TYPE: "memory"
+        VAULT_ENABLED: "false"
+        ENCRYPTION_KEY: "0000000000000000000000000000000000000000000000000000000000000001"
+        JWT_SECRET: "smoke-test-only-not-a-secret"
+        RELAYS: "ws://127.0.0.1:9"
+        USE_CLOISTR_FALLBACK: "false"
+        LNURL_AUTH_DOMAIN: "signer.smoke.test"
+        WEBAUTHN_RPID: "smoke.test"
+        WEBAUTHN_ORIGINS: "https://signer.smoke.test"
+        CLOISTR_ENVIRONMENT: "ci"
+        CLOISTR_BASE_DOMAIN: "smoke.test"
+        CLOISTR_SIGNER_URL: "http://appundertest:7777"
+        CLOISTR_APP_URL: "http://appundertest:7777"
+        CLOISTR_RELAY_URL: "ws://127.0.0.1:9"
+        CLOISTR_BLOSSOM_URL: "http://127.0.0.1:9"
+        CLOISTR_DISCOVERY_URL: "http://127.0.0.1:9"
+  script:
+    - node ci/smoke.cjs
 
 # The storage package's Postgres tests run against this service. Without it
 # they skipped in every pipeline, so nothing had ever run them in CI (found
