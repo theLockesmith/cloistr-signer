@@ -12,6 +12,7 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip13"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/metrics"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
 )
 
 // subscription holds a filter and handler pair for reconnection
@@ -527,7 +528,7 @@ func (c *Client) Subscribe(ctx context.Context, filters nostr.Filters, handler f
 			slog.Info("subscribed to relay", "url", url, "filters", filters)
 
 			for ev := range sub.Events {
-				handler(ev)
+				safe.Do("handling a relay event", func() { handler(ev) })
 			}
 		}(url, relay)
 	}
@@ -555,7 +556,7 @@ func (c *Client) SubscribeWithRelayInfo(ctx context.Context, filters nostr.Filte
 			slog.Info("subscribed to relay", "url", url, "filters", filters)
 
 			for ev := range sub.Events {
-				handler(ev, url)
+				safe.Do("handling a relay event", func() { handler(ev, url) })
 			}
 
 			// Subscription channel closed - connection dropped
@@ -635,7 +636,7 @@ func (c *Client) reconnectWithRelayInfoIfNeeded(ctx context.Context, filters nos
 				}
 				slog.Info("subscribed on reconnected relay", "url", url, "filters", filters)
 				for ev := range sub.Events {
-					handler(ev, url)
+					safe.Do("handling a relay event", func() { handler(ev, url) })
 				}
 				// Subscription channel closed - connection dropped
 				slog.Warn("reconnected relay subscription closed, will reconnect", "url", url)
@@ -711,7 +712,7 @@ func (c *Client) reconnectIfNeeded(ctx context.Context) {
 					}
 					slog.Info("subscribed on reconnected relay", "url", url, "filters", filters)
 					for ev := range subscription.Events {
-						handler(ev)
+						safe.Do("handling a relay event", func() { handler(ev) })
 					}
 				}(url, relay, sub.filters, sub.handler)
 			}

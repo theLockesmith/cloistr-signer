@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/metrics"
 	relay "git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nostr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/proxy"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip04"
@@ -538,6 +540,30 @@ func (s *Signer) evictIfKeyDeleted(ctx context.Context, pubkey string) bool {
 	return true
 }
 
+// The key maps change on every sign-in and sign-out, so each read takes keysLock.
+// Do not call these while holding it.
+
+// proxyURI returns the bunker URI of a proxy key.
+func (s *Signer) proxyURI(pubkey string) (string, bool) {
+	s.keysLock.RLock()
+	defer s.keysLock.RUnlock()
+	uri, ok := s.proxyKeys[pubkey]
+	return uri, ok
+}
+
+// relaysFor returns a copy of the relays configured for a key.
+func (s *Signer) relaysFor(pubkey string) []string {
+	s.keysLock.RLock()
+	defer s.keysLock.RUnlock()
+	return slices.Clone(s.keyRelays[pubkey])
+}
+
+func (s *Signer) loadedKeyCount() int {
+	s.keysLock.RLock()
+	defer s.keysLock.RUnlock()
+	return len(s.keys)
+}
+
 // IsKeyLoaded reports whether the given signing key's private material is
 // currently in the runtime map. Vault-encrypted keys are NOT loaded at startup
 // and are wiped on pod restart, so a cookie-SSO nostrconnect (no fresh password
@@ -582,6 +608,7 @@ func (s *Signer) UnregisterFrostKey(pubkey string) {
 
 // handleEventWithRelay wraps event handling with source relay tracking for targeted responses
 func (s *Signer) handleEventWithRelay(event *nostr.Event, sourceRelay string) {
+	defer safe.Recover("receiving a NIP-46 event")
 	if event.Kind != KindNIP46Request {
 		return
 	}
@@ -656,6 +683,7 @@ func (s *Signer) handleEventWithRelay(event *nostr.Event, sourceRelay string) {
 // takeover, from that replica's watcher goroutine — so it must not depend on
 // the caller's goroutine or on request-scoped state.
 func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey, sourceRelay string) {
+	defer safe.Recover("decrypting a NIP-46 request")
 	clientPubkey := event.PubKey
 	requestStart := time.Now()
 
@@ -685,7 +713,7 @@ func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey
 	if err != nil {
 		nip44Err = fmt.Errorf("conversation key: %w", err)
 	} else {
-		decrypted, nip44Err = nip44.Decrypt(event.Content, conversationKey)
+		decrypted, nip44Err = safe.DecryptNIP44(event.Content, conversationKey)
 		if nip44Err == nil {
 			useNIP44 = true
 			slog.Info("decrypted with NIP-44")
@@ -700,7 +728,7 @@ func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey
 			slog.Error("failed to compute shared secret", "error", err)
 			return
 		}
-		decrypted, nip04Err = nip04.Decrypt(event.Content, sharedSecret)
+		decrypted, nip04Err = safe.DecryptNIP04(event.Content, sharedSecret)
 		if nip04Err != nil {
 			slog.Error("failed to decrypt request",
 				"nip44_error", nip44Err,
@@ -741,6 +769,7 @@ func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey
 
 // processRequest handles a NIP-46 request, potentially waiting for authorization
 func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, clientPubkey, sourceRelay string, request *NIP46Request, perm *storage.Permission, permErr error, useNIP44 bool, requestStart time.Time) {
+	defer safe.Recover("answering a NIP-46 request")
 	// Log timing at the end
 	defer func() {
 		slog.Info("request completed",
@@ -776,6 +805,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 
 		// Update last used timestamp (async, don't block on this)
 		go func() {
+			defer safe.Recover("recording when a grant was used")
 			if err := s.storage.UpdatePermissionLastUsed(ctx, targetPubkey, clientPubkey); err != nil {
 				slog.Debug("failed to update last used timestamp", "error", err)
 			}
@@ -834,6 +864,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 				}
 				// Update last used timestamp (async)
 				go func() {
+					defer safe.Recover("recording when a grant was used")
 					if err := s.storage.UpdatePermissionLastUsed(ctx, targetPubkey, clientPubkey); err != nil {
 						slog.Debug("failed to update last used timestamp", "error", err)
 					}
@@ -1018,7 +1049,7 @@ func (s *Signer) handleRequest(ctx context.Context, targetPubkey, privateKey, cl
 
 		for _, auditEvent := range events {
 			// Add proxy/delegate info if this is a proxy key
-			if bunkerURI, isProxy := s.proxyKeys[targetPubkey]; isProxy {
+			if bunkerURI, isProxy := s.proxyURI(targetPubkey); isProxy {
 				if uri, parseErr := bunker.Parse(bunkerURI); parseErr == nil {
 					auditEvent.Details["proxy_key"] = targetPubkey
 					auditEvent.Details["upstream_pubkey"] = uri.SignerPubkey
@@ -1057,7 +1088,7 @@ func (s *Signer) handleRequest(ctx context.Context, targetPubkey, privateKey, cl
 	}
 
 	// Check if this is a proxy key - forward certain methods to upstream
-	bunkerURI, isProxy := s.proxyKeys[targetPubkey]
+	bunkerURI, isProxy := s.proxyURI(targetPubkey)
 	if isProxy && s.shouldProxyMethod(req.Method) {
 		return s.handleProxyRequest(ctx, targetPubkey, privateKey, bunkerURI, req, clientPubkey)
 	}
@@ -1619,7 +1650,7 @@ func (s *Signer) waitForCosignResponse(ctx context.Context, signerEphemeralSK, s
 		if err != nil {
 			return nil, fmt.Errorf("nip44 conversation key: %w", err)
 		}
-		plaintext, err := nip44.Decrypt(ev.Content, convKey)
+		plaintext, err := safe.DecryptNIP44(ev.Content, convKey)
 		if err != nil {
 			return nil, fmt.Errorf("nip44 decrypt: %w", err)
 		}
@@ -1730,7 +1761,7 @@ func (s *Signer) handleFrostUserSignEvent(ctx context.Context, key *storage.Key,
 	}
 
 	// Publish + wait for response over relays.
-	relays := s.keyRelays[key.Pubkey]
+	relays := s.relaysFor(key.Pubkey)
 	if len(relays) == 0 {
 		return "", errors.New("no relays configured for FROST cosign channel")
 	}
@@ -1948,7 +1979,7 @@ func (s *Signer) handleNIP04Decrypt(privateKey string, params []string) (string,
 		return "", fmt.Errorf("failed to compute shared secret: %w", err)
 	}
 
-	plaintext, err := nip04.Decrypt(ciphertext, sharedSecret)
+	plaintext, err := safe.DecryptNIP04(ciphertext, sharedSecret)
 	if err != nil {
 		return "", fmt.Errorf("decryption failed: %w", err)
 	}
@@ -1990,7 +2021,7 @@ func (s *Signer) handleNIP44Decrypt(privateKey string, params []string) (string,
 		return "", fmt.Errorf("failed to generate conversation key: %w", err)
 	}
 
-	plaintext, err := nip44.Decrypt(ciphertext, conversationKey)
+	plaintext, err := safe.DecryptNIP44(ciphertext, conversationKey)
 	if err != nil {
 		return "", fmt.Errorf("decryption failed: %w", err)
 	}
@@ -2066,7 +2097,7 @@ func (s *Signer) sendResponse(ctx context.Context, signerPubkey, privateKey, cli
 
 	// Get or create per-key relay client for this signer key
 	// This provides isolated rate limits per key
-	keyRelays := s.keyRelays[signerPubkey]
+	keyRelays := s.relaysFor(signerPubkey)
 	keyClient := s.keyRelayManager.GetClient(ctx, signerPubkey, privateKey, keyRelays)
 
 	// Build list of relays to try for response
@@ -2305,7 +2336,7 @@ func (s *Signer) GetStatus() map[string]interface{} {
 		connectedRelays = s.config.MapRelaysToPublic(s.relayClient.GetConnectedRelays())
 	}
 	return map[string]interface{}{
-		"keys_loaded":      len(s.keys),
+		"keys_loaded":      s.loadedKeyCount(),
 		"connected_relays": connectedRelays,
 	}
 }

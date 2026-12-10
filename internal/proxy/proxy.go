@@ -20,6 +20,7 @@ import (
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/bunker"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
 )
 
 const (
@@ -364,6 +365,7 @@ func (conn *UpstreamConnection) failPendingRequests(reason string) {
 
 // handleResponse processes a response from the upstream signer
 func (conn *UpstreamConnection) handleResponse(event *nostr.Event) {
+	defer safe.Recover("handling an upstream response")
 	// Try to decrypt the response
 	var decrypted string
 	var err error
@@ -372,7 +374,7 @@ func (conn *UpstreamConnection) handleResponse(event *nostr.Event) {
 	if conn.useNIP44.Load() {
 		conversationKey, kerr := nip44.GenerateConversationKey(conn.URI.SignerPubkey, conn.LocalPrivkey)
 		if kerr == nil {
-			decrypted, err = nip44.Decrypt(event.Content, conversationKey)
+			decrypted, err = safe.DecryptNIP44(event.Content, conversationKey)
 		}
 	}
 
@@ -383,7 +385,7 @@ func (conn *UpstreamConnection) handleResponse(event *nostr.Event) {
 			slog.Error("failed to compute shared secret for upstream response", "error", serr)
 			return
 		}
-		decrypted, err = nip04.Decrypt(event.Content, sharedSecret)
+		decrypted, err = safe.DecryptNIP04(event.Content, sharedSecret)
 		if err != nil {
 			slog.Error("failed to decrypt upstream response", "error", err)
 			return

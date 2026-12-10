@@ -11,6 +11,8 @@ import (
 
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip04"
+
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
 )
 
 // DMMessage represents a structured direct message
@@ -131,8 +133,16 @@ func (c *Client) SubscribeDMs(ctx context.Context, privateKey string, handler DM
 		},
 	}
 
-	// Event handler for DMs
-	eventHandler := func(event *nostr.Event, relayURL string) {
+	// Subscribe to each relay with NIP-42 auth support
+	c.subscribeDMsWithAuth(ctx, privateKey, filters, dmEventHandler(pubkey, privateKey, handler))
+
+	return nil
+}
+
+// dmEventHandler decrypts and parses DMs sent to pubkey and passes them to handler.
+func dmEventHandler(pubkey, privateKey string, handler DMHandler) func(*nostr.Event, string) {
+	return func(event *nostr.Event, relayURL string) {
+		defer safe.Recover("handling a DM")
 		// Skip our own messages
 		if event.PubKey == pubkey {
 			return
@@ -145,7 +155,7 @@ func (c *Client) SubscribeDMs(ctx context.Context, privateKey string, handler DM
 			return
 		}
 
-		decrypted, err := nip04.Decrypt(event.Content, shared)
+		decrypted, err := safe.DecryptNIP04(event.Content, shared)
 		if err != nil {
 			slog.Warn("failed to decrypt DM", "from", event.PubKey, "error", err)
 			return
@@ -162,11 +172,6 @@ func (c *Client) SubscribeDMs(ctx context.Context, privateKey string, handler DM
 		slog.Debug("received DM", "type", msg.Type, "from", event.PubKey, "relay", relayURL)
 		handler(event.PubKey, &msg)
 	}
-
-	// Subscribe to each relay with NIP-42 auth support
-	c.subscribeDMsWithAuth(ctx, privateKey, filters, eventHandler)
-
-	return nil
 }
 
 // subscribeDMsWithAuth subscribes with NIP-42 authentication support
@@ -243,7 +248,7 @@ func (c *Client) subscribeDMToRelayWithAuth(ctx context.Context, privateKey, url
 				slog.Warn("DM subscription events closed", "url", url)
 				return
 			}
-			handler(ev, url)
+			safe.Do("handling a relay event", func() { handler(ev, url) })
 		}
 	}
 }
@@ -317,7 +322,7 @@ func (c *Client) QueryDMs(ctx context.Context, privateKey string, since, until t
 				continue
 			}
 
-			decrypted, err := nip04.Decrypt(event.Content, shared)
+			decrypted, err := safe.DecryptNIP04(event.Content, shared)
 			if err != nil {
 				continue
 			}

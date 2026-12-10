@@ -11,6 +11,7 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip13"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/metrics"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
 )
 
 // KeyRelayManager manages per-key relay connections.
@@ -519,7 +520,7 @@ func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url strin
 				c.mu.Unlock()
 				return
 			}
-			handler(ev, url)
+			safe.Do("handling a relay event", func() { handler(ev, url) })
 		}
 	}
 }

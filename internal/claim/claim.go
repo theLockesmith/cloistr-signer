@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
 )
 
 const (
@@ -229,6 +231,7 @@ func (c *Claimer) markDone(eventID string) {
 // watchAndTakeOver polls the claim until the owner finishes, the owner dies (in
 // which case we take over), or the budget runs out.
 func (c *Claimer) watchAndTakeOver(eventID string, process func()) {
+	defer safe.Recover("taking over a request")
 	key := keyPrefix + eventID
 	deadline := time.Now().Add(c.watchBudget)
 	for time.Now().Before(deadline) {
