@@ -13,6 +13,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
 	relay "git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nostr"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -142,6 +143,7 @@ Available commands:
 
 // handleEvent processes incoming DM events from admins
 func (h *Handler) handleEvent(event *nostr.Event) {
+	defer safe.Recover("handling an admin DM")
 	if event.Kind != KindEncryptedDM {
 		return
 	}
@@ -186,7 +188,7 @@ func (h *Handler) handleEvent(event *nostr.Event) {
 		return
 	}
 
-	decrypted, err := nip04.Decrypt(event.Content, sharedSecret)
+	decrypted, err := safe.DecryptNIP04(event.Content, sharedSecret)
 	if err != nil {
 		slog.Error("failed to decrypt admin DM", "error", err)
 		return
