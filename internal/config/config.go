@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -9,6 +10,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/seal"
 )
 
 // Config holds all configuration for the signer service
@@ -244,8 +247,39 @@ type AuthConfig struct {
 	AttemptsPerIP        int `yaml:"attempts_per_ip"`        // AUTH_ATTEMPTS_PER_IP (default 30)
 	AttemptWindowMinutes int `yaml:"attempt_window_minutes"` // AUTH_ATTEMPT_WINDOW_MINUTES (default 15)
 	// Cross-subdomain SSO (unified-auth-design §5)
+	CookieName     string   `yaml:"cookie_name"`     // Session cookie name (CLOISTR_AUTH_COOKIE_NAME). Empty = auth_token. Read it with SessionCookieName.
 	CookieDomain   string   `yaml:"cookie_domain"`   // Parent-domain for auth cookie, e.g. ".cloistr.xyz". Empty = host-only (dev/localhost).
 	AllowedOrigins []string `yaml:"allowed_origins"` // Extra CORS origins beyond *.cloistr.xyz and localhost (escape hatch).
+}
+
+// defaultSessionCookie is the session cookie's name unless CookieName is set.
+const defaultSessionCookie = "auth_token"
+
+// SessionCookieName is the one name the session cookie is read, written and
+// cleared under. There is no fallback to the default when another name is set:
+// a browser signed in to production also sends production's auth_token to every
+// *.staging.cloistr.xyz host, and staging must never read it.
+func (a *AuthConfig) SessionCookieName() string {
+	if a.CookieName == "" {
+		return defaultSessionCookie
+	}
+	return a.CookieName
+}
+
+// validateCookieName rejects names a browser or net/http would silently drop,
+// which would leave sign-in answering 200 and never sticking.
+func (a *AuthConfig) validateCookieName() error {
+	name := a.SessionCookieName()
+	if err := (&http.Cookie{Name: name, Value: "x"}).Valid(); err != nil {
+		return fmt.Errorf("invalid CLOISTR_AUTH_COOKIE_NAME (yaml auth.cookie_name) %q: not a valid cookie name", name)
+	}
+	if name == seal.SplitHalfCookieName {
+		return fmt.Errorf("invalid CLOISTR_AUTH_COOKIE_NAME (yaml auth.cookie_name) %q: the signer already uses that cookie for stay-signed-in", name)
+	}
+	if a.CookieDomain != "" && strings.HasPrefix(strings.ToLower(name), "__host-") {
+		return fmt.Errorf("invalid CLOISTR_AUTH_COOKIE_NAME (yaml auth.cookie_name) %q: browsers refuse a __Host- cookie that has a domain (COOKIE_DOMAIN)", name)
+	}
+	return nil
 }
 
 // WebAuthnConfig holds WebAuthn/passkey configuration
@@ -514,6 +548,9 @@ func Load() (*Config, error) {
 	}
 
 	// Cross-subdomain SSO cookie and CORS configuration
+	if cookieName := os.Getenv("CLOISTR_AUTH_COOKIE_NAME"); cookieName != "" {
+		cfg.Auth.CookieName = cookieName
+	}
 	if cookieDomain := os.Getenv("COOKIE_DOMAIN"); cookieDomain != "" {
 		cfg.Auth.CookieDomain = cookieDomain
 	}
@@ -710,7 +747,7 @@ func (c *Config) Validate() error {
 	if len(missing) > 0 {
 		return fmt.Errorf("required configuration unset, refusing to start: %s", strings.Join(missing, ", "))
 	}
-	return nil
+	return c.Auth.validateCookieName()
 }
 
 func getEnv(key, defaultValue string) string {

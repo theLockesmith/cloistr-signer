@@ -50,7 +50,7 @@ func (h *Handler) handleSessionState(w http.ResponseWriter, r *http.Request) {
 		h.errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	token := requestToken(r)
+	token := h.requestToken(r)
 	if token == "" {
 		h.sessionGone(w, "missing")
 		return

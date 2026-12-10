@@ -82,6 +82,7 @@ See the Atlas role at `~/Atlas/roles/kube/cloistr-signer/` for Kubernetes deploy
 | `NOTIFY_ADMINS` | DM admins for pending requests | `true` |
 | `JWT_SECRET` | Secret for JWT signing | (none) |
 | `JWT_EXPIRY` | JWT expiry in hours | `24` |
+| `CLOISTR_AUTH_COOKIE_NAME` | Session cookie name; only this name is read or written | `auth_token` |
 | `MFA_ISSUER` | TOTP issuer name | `Coldforge` |
 | `MAX_FAILED_LOGINS` | Max failures before lockout | `5` |
 | `LOCKOUT_MINUTES` | Lockout duration | `15` |

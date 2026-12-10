@@ -237,6 +237,7 @@ Once all keys show `encryption_method=vault` in the database, you can remove `EN
 |----------|---------|-------------|
 | `JWT_SECRET` | - | Secret for signing JWTs (required for web UI) |
 | `JWT_EXPIRY` | `24` | JWT expiry in hours |
+| `CLOISTR_AUTH_COOKIE_NAME` | `auth_token` | Session cookie name. When set, only this name is read or written; the server refuses to start if it is not a usable cookie name. Every service that reads the cookie must use the same name |
 | `SESSION_INACTIVITY_MINUTES` | `1440` | Session timeout after inactivity |
 | `MFA_ISSUER` | `Cloistr` | TOTP issuer name |
 | `MAX_FAILED_LOGINS` | `5` | Failed attempts before lockout |

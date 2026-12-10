@@ -87,7 +87,8 @@ type forwarder struct {
 	aead         cipher.AEAD
 	locator      KeyLocator
 	client       *http.Client
-	allowAnyAddr bool // tests only: httptest listens on loopback
+	cookieName   string // session cookie name on the re-run request
+	allowAnyAddr bool   // tests only: httptest listens on loopback
 	serve        http.HandlerFunc
 	evictLocal   func(ctx context.Context, pubkeys []string)
 
@@ -123,6 +124,8 @@ func (h *Handler) SetForwarding(secret []byte, loc KeyLocator) error {
 		locator: loc,
 		client:  &http.Client{Timeout: forwardTimeout},
 		serve:   h.handleNostrConnectSession,
+
+		cookieName: h.config.Auth.SessionCookieName(),
 		evictLocal: func(ctx context.Context, pubkeys []string) {
 			for _, pk := range pubkeys {
 				h.signer.UnregisterKey(pk)
@@ -294,7 +297,7 @@ func (f *forwarder) receive(w http.ResponseWriter, r *http.Request) {
 		inner.Header.Set("Authorization", fr.Authorization)
 	}
 	if fr.AuthCookie != "" {
-		inner.AddCookie(&http.Cookie{Name: "auth_token", Value: fr.AuthCookie})
+		inner.AddCookie(&http.Cookie{Name: f.cookieName, Value: fr.AuthCookie})
 	}
 	rec := &bufferedResponse{header: http.Header{}, status: http.StatusOK}
 	f.serve(rec, inner)

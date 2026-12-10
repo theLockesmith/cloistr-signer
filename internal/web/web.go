@@ -887,14 +887,15 @@ func (h *Handler) handleSettings(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// newAuthCookie builds a Secure HttpOnly Lax auth_token cookie.
+// newAuthCookie builds a Secure HttpOnly Lax session cookie (auth_token unless
+// CLOISTR_AUTH_COOKIE_NAME is set).
 // When cfg.Auth.CookieDomain is non-empty (e.g. ".cloistr.xyz" in prod), the
 // Domain attribute is set so the cookie is shared across all *.cloistr.xyz
 // subdomains (cross-subdomain SSO). When empty (dev/localhost), Domain is
 // omitted and the browser scopes the cookie to the issuing host only.
 func (h *Handler) newAuthCookie(token string, expiresAt time.Time) *http.Cookie {
 	c := &http.Cookie{
-		Name:     "auth_token",
+		Name:     h.config.Auth.SessionCookieName(),
 		Value:    token,
 		Path:     "/",
 		Expires:  expiresAt,
@@ -908,11 +909,11 @@ func (h *Handler) newAuthCookie(token string, expiresAt time.Time) *http.Cookie 
 	return c
 }
 
-// clearAuthCookie returns a cookie that immediately expires auth_token.
+// clearAuthCookie returns a cookie that immediately expires the session cookie.
 // The Domain attribute must match the one used when the cookie was set.
 func (h *Handler) clearAuthCookie() *http.Cookie {
 	c := &http.Cookie{
-		Name:     "auth_token",
+		Name:     h.config.Auth.SessionCookieName(),
 		Value:    "",
 		Path:     "/",
 		MaxAge:   -1,
@@ -1327,7 +1328,7 @@ func (h *Handler) endSession(ctx context.Context, sessionID string) {
 // handleLogout clears the auth cookie and redirects to login
 func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 	// Delete the session from the database if it exists
-	if cookie, err := r.Cookie("auth_token"); err == nil {
+	if cookie, err := r.Cookie(h.config.Auth.SessionCookieName()); err == nil {
 		if claims, err := auth.ValidateJWT(h.authConfig, cookie.Value); err == nil && claims.SessionID != "" {
 			h.endSession(r.Context(), claims.SessionID)
 		}
@@ -1546,7 +1547,7 @@ func (h *Handler) jsonError(w http.ResponseWriter, status int, message string) {
 }
 
 func (h *Handler) getCurrentUser(r *http.Request) *storage.User {
-	cookie, err := r.Cookie("auth_token")
+	cookie, err := r.Cookie(h.config.Auth.SessionCookieName())
 	if err != nil {
 		return nil
 	}

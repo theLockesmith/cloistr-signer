@@ -56,6 +56,7 @@ For quick start and essential info, see [CLAUDE.md](../CLAUDE.md).
 |----------|---------|-------------|
 | `JWT_SECRET` | - | JWT signing secret |
 | `JWT_EXPIRY` | `24h` | Token validity |
+| `CLOISTR_AUTH_COOKIE_NAME` | `auth_token` | Session cookie name; only this name is read or written |
 | `MFA_ISSUER` | `Coldforge Signer` | TOTP issuer name |
 | `MAX_FAILED_LOGINS` | `5` | Before lockout |
 | `LOCKOUT_MINUTES` | `15` | Lockout duration |

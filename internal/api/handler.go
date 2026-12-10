@@ -3577,12 +3577,12 @@ func (h *Handler) handleUserSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 // requestToken returns the bearer token (API clients) or, failing that, the
-// auth_token cookie (web UI). Empty when the request carries neither.
-func requestToken(r *http.Request) string {
+// session cookie (web UI). Empty when the request carries neither.
+func (h *Handler) requestToken(r *http.Request) string {
 	if parts := strings.SplitN(r.Header.Get("Authorization"), " ", 2); len(parts) == 2 && parts[0] == "Bearer" && parts[1] != "" {
 		return parts[1]
 	}
-	if cookie, err := r.Cookie("auth_token"); err == nil {
+	if cookie, err := r.Cookie(h.config.Auth.SessionCookieName()); err == nil {
 		return cookie.Value
 	}
 	return ""
@@ -3590,7 +3590,7 @@ func requestToken(r *http.Request) string {
 
 // validateAuthHeader validates the Authorization header or auth cookie and returns JWT claims
 func (h *Handler) validateAuthHeader(r *http.Request) (*auth.JWTClaims, error) {
-	token := requestToken(r)
+	token := h.requestToken(r)
 	if token == "" {
 		return nil, auth.ErrInvalidToken
 	}
@@ -4678,7 +4678,7 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 		// consent rather than asking again.
 		fwdBody, _ := json.Marshal(map[string]any{"uri": req.URI, "key_id": req.KeyID, "consent": true})
 		fr := forwardedRequest{Authorization: r.Header.Get("Authorization"), Body: fwdBody}
-		if c, cerr := r.Cookie("auth_token"); cerr == nil {
+		if c, cerr := r.Cookie(h.config.Auth.SessionCookieName()); cerr == nil {
 			fr.AuthCookie = c.Value
 		}
 		status, body, ferr := h.forward.forwardSession(r.Context(), key.Pubkey, fr)
@@ -4962,7 +4962,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 		if !h.signer.IsKeyLoaded(key.Pubkey) && h.forward != nil && !isForwarded(r.Context()) {
 			// Another replica may hold the key (the user's login ran there).
 			fr := forwardedRequest{Authorization: r.Header.Get("Authorization"), Body: rawBody}
-			if c, cerr := r.Cookie("auth_token"); cerr == nil {
+			if c, cerr := r.Cookie(h.config.Auth.SessionCookieName()); cerr == nil {
 				fr.AuthCookie = c.Value
 			}
 			status, body, ferr := h.forward.forwardSession(r.Context(), key.Pubkey, fr)
@@ -5078,14 +5078,15 @@ func (h *Handler) handleNostrConnectRevoke(w http.ResponseWriter, r *http.Reques
 	h.jsonResponse(w, http.StatusOK, map[string]string{"message": "all app connections revoked"})
 }
 
-// newAuthCookie builds a Secure HttpOnly Lax auth_token cookie.
+// newAuthCookie builds a Secure HttpOnly Lax session cookie (auth_token unless
+// CLOISTR_AUTH_COOKIE_NAME is set).
 // When cfg.Auth.CookieDomain is non-empty (e.g. ".cloistr.xyz" in prod), the
 // Domain attribute is set so the cookie is shared across all *.cloistr.xyz
 // subdomains (cross-subdomain SSO). When empty (dev/localhost), the Domain
 // attribute is omitted and the browser scopes the cookie to the issuing host.
 func (h *Handler) newAuthCookie(token string, expiresAt time.Time) *http.Cookie {
 	c := &http.Cookie{
-		Name:     "auth_token",
+		Name:     h.config.Auth.SessionCookieName(),
 		Value:    token,
 		Path:     "/",
 		Expires:  expiresAt,
@@ -5099,13 +5100,13 @@ func (h *Handler) newAuthCookie(token string, expiresAt time.Time) *http.Cookie 
 	return c
 }
 
-// clearAuthCookie returns a cookie that immediately expires auth_token.
+// clearAuthCookie returns a cookie that immediately expires the session cookie.
 // The Domain attribute must match the one used when the cookie was set so that
 // the browser actually removes the parent-domain cookie and not just a
 // host-scoped shadow.
 func (h *Handler) clearAuthCookie() *http.Cookie {
 	c := &http.Cookie{
-		Name:     "auth_token",
+		Name:     h.config.Auth.SessionCookieName(),
 		Value:    "",
 		Path:     "/",
 		MaxAge:   -1,
