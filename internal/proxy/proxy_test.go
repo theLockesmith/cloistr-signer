@@ -87,13 +87,13 @@ func TestClientClose(t *testing.T) {
 
 func TestUpstreamConnectionClose(t *testing.T) {
 	conn := &UpstreamConnection{
-		pending:   make(map[string]*pendingResponse),
-		connected: true,
+		pending: make(map[string]*pendingResponse),
 	}
+	conn.connected.Store(true)
 
 	conn.Close()
 
-	if conn.connected {
+	if conn.connected.Load() {
 		t.Error("expected connected to be false after close")
 	}
 }

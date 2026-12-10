@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/auth"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -30,7 +29,7 @@ func TestAdminUserIDs_GrantAdminAuthorization(t *testing.T) {
 		{"admin-acct", http.StatusOK, true},
 		{"plain-acct", http.StatusForbidden, false},
 	} {
-		token, _, _ := auth.GenerateJWT(h.authConfig, tc.id, tc.id)
+		token, _, _ := sessionJWT(h, tc.id, tc.id)
 
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/users", nil)
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -61,7 +60,7 @@ func TestUserMe_ReportsStoredAdminRole(t *testing.T) {
 	if err := store.CreateUser(context.Background(), &storage.User{ID: "role-admin", Username: "role-admin", Role: "admin", PasswordHash: "x", CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	token, _, _ := auth.GenerateJWT(h.authConfig, "role-admin", "role-admin")
+	token, _, _ := sessionJWT(h, "role-admin", "role-admin")
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/users/me", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rr := httptest.NewRecorder()

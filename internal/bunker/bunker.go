@@ -78,7 +78,7 @@ func Parse(uriStr string) (*URI, error) {
 	}
 
 	uri := &URI{
-		SignerPubkey: pubkey,
+		SignerPubkey: strings.ToLower(pubkey), // pubkeys are stored and compared in lowercase
 	}
 
 	// Parse query params

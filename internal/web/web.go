@@ -3,7 +3,6 @@ package web
 import (
 	"context"
 	"embed"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/authguard"
@@ -399,11 +398,11 @@ func (h *Handler) registerSPARoutes(mux *http.ServeMux) {
 
 	// Legacy web API endpoints (for backward compatibility with existing clients)
 	mux.HandleFunc("/web/api/login", h.handleAPILogin)
-	mux.HandleFunc("/web/api/login/nip07", h.handleAPINIP07Login)
-	mux.HandleFunc("/web/api/register", h.handleAPIRegister)
+	mux.HandleFunc("/web/api/login/nip07", h.handleRetired)
+	mux.HandleFunc("/web/api/register", h.handleRetired)
 	mux.HandleFunc("/web/api/approve", h.requireAuth(h.handleAPIApprove))
 	mux.HandleFunc("/web/api/deny", h.requireAuth(h.handleAPIDeny))
-	mux.HandleFunc("/web/api/settings/pubkey", h.requireAuth(h.handleAPISettingsPubkey))
+	mux.HandleFunc("/web/api/settings/pubkey", h.handleRetired)
 	mux.HandleFunc("/web/api/relay/check", h.requireAuth(h.handleAPIRelayCheck))
 
 	// Logout endpoint (clears cookie)
@@ -450,11 +449,11 @@ func (h *Handler) registerTemplateRoutes(mux *http.ServeMux) {
 
 	// API endpoints for web UI
 	mux.HandleFunc("/web/api/login", h.handleAPILogin)
-	mux.HandleFunc("/web/api/login/nip07", h.handleAPINIP07Login)
-	mux.HandleFunc("/web/api/register", h.handleAPIRegister)
+	mux.HandleFunc("/web/api/login/nip07", h.handleRetired)
+	mux.HandleFunc("/web/api/register", h.handleRetired)
 	mux.HandleFunc("/web/api/approve", h.requireAuth(h.handleAPIApprove))
 	mux.HandleFunc("/web/api/deny", h.requireAuth(h.handleAPIDeny))
-	mux.HandleFunc("/web/api/settings/pubkey", h.requireAuth(h.handleAPISettingsPubkey))
+	mux.HandleFunc("/web/api/settings/pubkey", h.handleRetired)
 	mux.HandleFunc("/web/api/relay/check", h.requireAuth(h.handleAPIRelayCheck))
 }
 
@@ -929,6 +928,12 @@ func (h *Handler) clearAuthCookie() *http.Cookie {
 
 // API handlers
 
+// handleRetired answers routes of the old web UI that no longer exist. Accounts
+// are created with POST /api/v1/users/register.
+func (h *Handler) handleRetired(w http.ResponseWriter, r *http.Request) {
+	h.jsonError(w, http.StatusGone, "This endpoint has been retired")
+}
+
 // handleAPILogin handles login form submission
 func (h *Handler) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -1075,246 +1080,6 @@ func (h *Handler) handleAPILogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleAPINIP07Login handles NIP-07 login
-func (h *Handler) handleAPINIP07Login(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		h.jsonError(w, http.StatusMethodNotAllowed, "Method not allowed")
-		return
-	}
-
-	var req struct {
-		Pubkey    string `json:"pubkey"`
-		Signature string `json:"signature"`
-		Challenge string `json:"challenge"`
-		Remember  bool   `json:"remember"` // "Remember this device" checkbox
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		h.jsonError(w, http.StatusBadRequest, "Invalid request")
-		return
-	}
-
-	// Verify the NIP-07 Schnorr signature before trusting the pubkey claim.
-	// The client sends a signed kind-27235 nostr event in the Signature field.
-	// We verify: (1) event.PubKey == req.Pubkey, (2) the "challenge" tag matches
-	// req.Challenge, (3) the BIP-340 Schnorr signature is valid.
-	var authEvent nostr.Event
-	if err := json.Unmarshal([]byte(req.Signature), &authEvent); err != nil {
-		h.jsonError(w, http.StatusBadRequest, "Invalid signature: expected signed event JSON")
-		return
-	}
-	if authEvent.PubKey != req.Pubkey {
-		h.jsonError(w, http.StatusUnauthorized, "Pubkey mismatch")
-		return
-	}
-	challengeOK := false
-	for _, tag := range authEvent.Tags {
-		if len(tag) >= 2 && tag[0] == "challenge" && tag[1] == req.Challenge {
-			challengeOK = true
-			break
-		}
-	}
-	if !challengeOK {
-		h.jsonError(w, http.StatusUnauthorized, "Challenge mismatch")
-		return
-	}
-	if ok, err := authEvent.CheckSignature(); err != nil || !ok {
-		h.jsonError(w, http.StatusUnauthorized, "Invalid signature")
-		return
-	}
-
-	// Check if pubkey belongs to a registered user
-	user, err := h.storage.GetUserByPubkey(r.Context(), req.Pubkey)
-	if err != nil {
-		// Fall back to admin pubkeys config for backwards compatibility
-		isAdmin := false
-		for _, admin := range h.config.Auth.AdminPubkeys {
-			if admin == req.Pubkey {
-				isAdmin = true
-				break
-			}
-		}
-		if !isAdmin {
-			h.jsonError(w, http.StatusForbidden, "No account linked to this pubkey")
-			return
-		}
-		// Ensure platform user exists for cross-service authorization
-		if err := h.storage.EnsurePlatformUser(r.Context(), req.Pubkey); err != nil {
-			slog.Warn("failed to ensure platform user for admin", "error", err, "pubkey", req.Pubkey[:16]+"...")
-		}
-		// Config-based admin login (no session tracking for these legacy logins)
-		token, expiresAt, err := auth.GenerateJWT(h.authConfig, req.Pubkey, "admin:"+req.Pubkey[:8])
-		if err != nil {
-			h.jsonError(w, http.StatusInternalServerError, "Failed to generate token")
-			return
-		}
-		http.SetCookie(w, h.newAuthCookie(token, expiresAt))
-		slog.Info("admin logged in via NIP-07 (config)", "pubkey", req.Pubkey[:16]+"...")
-		h.jsonResponse(w, http.StatusOK, map[string]interface{}{
-			"success":  true,
-			"redirect": "/dashboard",
-		})
-		return
-	}
-
-	// Ensure platform user exists for cross-service authorization
-	if err := h.storage.EnsurePlatformUser(r.Context(), req.Pubkey); err != nil {
-		slog.Warn("failed to ensure platform user", "error", err, "pubkey", req.Pubkey[:16]+"...")
-	}
-
-	// Create database session for activity tracking
-	sessionID, err := auth.GenerateSessionID()
-	if err != nil {
-		h.jsonError(w, http.StatusInternalServerError, "Failed to create session")
-		return
-	}
-
-	now := time.Now()
-	var expiresAt time.Time
-	if req.Remember {
-		// "Remember this device" - use extended expiry
-		expiresAt = now.Add(time.Duration(h.config.Auth.RememberDeviceDays) * 24 * time.Hour)
-	} else {
-		// Standard session - use JWT expiry as max lifetime
-		expiresAt = now.Add(time.Duration(h.config.Auth.JWTExpiry) * time.Hour)
-	}
-
-	// Privacy-architecture §3.6: per-session IPs not retained.
-	session := &storage.UserSession{
-		ID:             sessionID,
-		UserID:         user.ID,
-		UserAgent:      r.UserAgent(),
-		RememberDevice: req.Remember,
-		LastActivity:   &now,
-		ExpiresAt:      expiresAt,
-		CreatedAt:      now,
-	}
-	if err := h.storage.CreateUserSession(r.Context(), session); err != nil {
-		slog.Warn("failed to create user session", "error", err)
-		// Continue anyway - session tracking is not critical
-	}
-
-	// Generate token with session ID
-	token, _, err := auth.GenerateJWTWithSession(h.authConfig, user.ID, user.Username, sessionID)
-	if err != nil {
-		h.jsonError(w, http.StatusInternalServerError, "Failed to generate token")
-		return
-	}
-
-	http.SetCookie(w, h.newAuthCookie(token, expiresAt))
-
-	slog.Info("user logged in via NIP-07", "username", user.Username, "pubkey", req.Pubkey[:16]+"...", "remember", req.Remember)
-
-	h.jsonResponse(w, http.StatusOK, map[string]interface{}{
-		"success":  true,
-		"redirect": "/dashboard",
-	})
-}
-
-// handleAPIRegister handles registration form submission
-func (h *Handler) handleAPIRegister(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		h.jsonError(w, http.StatusMethodNotAllowed, "Method not allowed")
-		return
-	}
-
-	var req struct {
-		Username string `json:"username"`
-		Email    string `json:"email"`
-		Password string `json:"password"`
-		Pubkey   string `json:"pubkey"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		h.jsonError(w, http.StatusBadRequest, "Invalid request")
-		return
-	}
-
-	// Validate
-	if len(req.Username) < 3 {
-		h.jsonError(w, http.StatusBadRequest, "Username must be at least 3 characters")
-		return
-	}
-	if strings.Contains(req.Username, ":") {
-		h.jsonError(w, http.StatusBadRequest, "Username may not contain ':'")
-		return
-	}
-	if len(req.Password) < 8 {
-		h.jsonError(w, http.StatusBadRequest, "Password must be at least 8 characters")
-		return
-	}
-
-	// Parse pubkey (npub bech32 or hex)
-	pubkeyHex := ""
-	if req.Pubkey != "" {
-		if strings.HasPrefix(req.Pubkey, "npub1") {
-			_, val, err := nip19.Decode(req.Pubkey)
-			if err != nil {
-				h.jsonError(w, http.StatusBadRequest, "Invalid npub format")
-				return
-			}
-			pubkeyHex = val.(string)
-		} else {
-			// Validate hex format
-			if len(req.Pubkey) != 64 {
-				h.jsonError(w, http.StatusBadRequest, "Public key must be 64 hex characters or npub format")
-				return
-			}
-			if _, err := hex.DecodeString(req.Pubkey); err != nil {
-				h.jsonError(w, http.StatusBadRequest, "Invalid hex public key")
-				return
-			}
-			pubkeyHex = req.Pubkey
-		}
-	}
-
-	// Check if exists
-	if _, err := h.storage.GetUserByUsername(r.Context(), req.Username); err == nil {
-		h.jsonError(w, http.StatusConflict, "Username already exists")
-		return
-	}
-
-	// Hash password
-	hash, err := auth.HashPassword(req.Password, h.authConfig.BcryptCost)
-	if err != nil {
-		h.jsonError(w, http.StatusInternalServerError, "Failed to hash password")
-		return
-	}
-
-	// Determine role: first user gets admin
-	role := "user"
-	existingUsers, _ := h.storage.ListUsers(r.Context())
-	if len(existingUsers) == 0 {
-		role = "admin"
-	}
-
-	// Create user
-	userID, _ := auth.GenerateUserID()
-	now := time.Now()
-	user := &storage.User{
-		ID:           userID,
-		Username:     req.Username,
-		Email:        req.Email,
-		Pubkey:       pubkeyHex,
-		Role:         role,
-		PasswordHash: hash,
-		CreatedAt:    now,
-		UpdatedAt:    now,
-	}
-
-	if err := h.storage.CreateUser(r.Context(), user); err != nil {
-		h.jsonError(w, http.StatusInternalServerError, "Failed to create user")
-		return
-	}
-
-	slog.Info("user registered via web", "username", req.Username, "role", role)
-
-	h.jsonResponse(w, http.StatusCreated, map[string]interface{}{
-		"success":  true,
-		"redirect": "/login",
-	})
-}
-
 // endSession deletes a sign-in session and its stay-signed-in seals. Replicas
 // holding a key restored from those seals lock it on their next reconcile pass.
 func (h *Handler) endSession(ctx context.Context, sessionID string) {
@@ -1340,6 +1105,16 @@ func (h *Handler) handleLogout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/login", http.StatusFound)
 }
 
+// ownsRequest: only the owner of the key a request is for may decide it.
+func (h *Handler) ownsRequest(r *http.Request, req *storage.PendingRequest) bool {
+	user := h.getCurrentUser(r)
+	if user == nil {
+		return false
+	}
+	key, err := h.storage.GetKeyByPubkey(r.Context(), req.KeyPubkey)
+	return err == nil && key.OwnerID != "" && key.OwnerID == user.ID
+}
+
 // handleAPIApprove handles request approval
 func (h *Handler) handleAPIApprove(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -1361,6 +1136,10 @@ func (h *Handler) handleAPIApprove(w http.ResponseWriter, r *http.Request) {
 	// Get pending request
 	pendingReq, err := h.storage.GetPendingRequest(r.Context(), req.RequestID)
 	if err != nil {
+		h.jsonError(w, http.StatusNotFound, "Request not found or expired")
+		return
+	}
+	if !h.ownsRequest(r, pendingReq) {
 		h.jsonError(w, http.StatusNotFound, "Request not found or expired")
 		return
 	}
@@ -1420,6 +1199,10 @@ func (h *Handler) handleAPIDeny(w http.ResponseWriter, r *http.Request) {
 		h.jsonError(w, http.StatusNotFound, "Request not found or expired")
 		return
 	}
+	if !h.ownsRequest(r, pendingReq) {
+		h.jsonError(w, http.StatusNotFound, "Request not found or expired")
+		return
+	}
 
 	h.storage.DeletePendingRequest(r.Context(), req.RequestID)
 	h.reqHandler.DenyRequest(req.RequestID, pendingReq)
@@ -1430,93 +1213,6 @@ func (h *Handler) handleAPIDeny(w http.ResponseWriter, r *http.Request) {
 		"success": true,
 		"message": "Request denied",
 	})
-}
-
-// handleAPISettingsPubkey handles linking/unlinking pubkey for extension login
-func (h *Handler) handleAPISettingsPubkey(w http.ResponseWriter, r *http.Request) {
-	user := h.getCurrentUser(r)
-	if user == nil {
-		h.jsonError(w, http.StatusUnauthorized, "Not authenticated")
-		return
-	}
-
-	// Get full user account
-	account, err := h.storage.GetUser(r.Context(), user.ID)
-	if err != nil {
-		h.jsonError(w, http.StatusInternalServerError, "Failed to load account")
-		return
-	}
-
-	switch r.Method {
-	case http.MethodPost:
-		// Link pubkey
-		var req struct {
-			Pubkey string `json:"pubkey"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			h.jsonError(w, http.StatusBadRequest, "Invalid request")
-			return
-		}
-
-		pubkey := req.Pubkey
-		if pubkey == "" {
-			h.jsonError(w, http.StatusBadRequest, "Pubkey is required")
-			return
-		}
-
-		// Parse pubkey (npub bech32 or hex)
-		if strings.HasPrefix(pubkey, "npub") {
-			_, val, err := nip19.Decode(pubkey)
-			if err != nil {
-				h.jsonError(w, http.StatusBadRequest, "Invalid npub format")
-				return
-			}
-			pubkey = val.(string)
-		}
-
-		// Validate hex format
-		if len(pubkey) != 64 {
-			h.jsonError(w, http.StatusBadRequest, "Invalid pubkey length")
-			return
-		}
-
-		// Check if pubkey is already linked to another account
-		existingUser, _ := h.storage.GetUserByPubkey(r.Context(), pubkey)
-		if existingUser != nil && existingUser.ID != account.ID {
-			h.jsonError(w, http.StatusConflict, "This pubkey is already linked to another account")
-			return
-		}
-
-		// Update user
-		account.Pubkey = pubkey
-		if err := h.storage.UpdateUser(r.Context(), account); err != nil {
-			h.jsonError(w, http.StatusInternalServerError, "Failed to update account")
-			return
-		}
-
-		slog.Info("pubkey linked to account", "user", account.Username, "pubkey", pubkey[:16]+"...")
-		h.jsonResponse(w, http.StatusOK, map[string]interface{}{
-			"success": true,
-			"message": "Pubkey linked successfully",
-		})
-
-	case http.MethodDelete:
-		// Unlink pubkey
-		account.Pubkey = ""
-		if err := h.storage.UpdateUser(r.Context(), account); err != nil {
-			h.jsonError(w, http.StatusInternalServerError, "Failed to update account")
-			return
-		}
-
-		slog.Info("pubkey unlinked from account", "user", account.Username)
-		h.jsonResponse(w, http.StatusOK, map[string]interface{}{
-			"success": true,
-			"message": "Pubkey unlinked",
-		})
-
-	default:
-		h.jsonError(w, http.StatusMethodNotAllowed, "Method not allowed")
-	}
 }
 
 // Helper methods
@@ -1556,14 +1252,10 @@ func (h *Handler) getCurrentUser(r *http.Request) *storage.User {
 		return nil
 	}
 
-	// Check if this is a config-based admin login (NIP-07 via AdminPubkeys).
-	// The pubkey decides, never the "admin:" username prefix.
-	if h.config.Auth.IsAdminPubkey(claims.UserID) {
-		return &storage.User{
-			ID:       claims.UserID,
-			Username: claims.Username,
-			Role:     "admin",
-		}
+	// Every sign-in has a session row, so that it can be ended. A token that
+	// names none is refused.
+	if claims.SessionID == "" {
+		return nil
 	}
 
 	// If we have a session ID, verify the session is still valid

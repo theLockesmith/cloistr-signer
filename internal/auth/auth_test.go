@@ -78,25 +78,25 @@ func TestGenerateJWT(t *testing.T) {
 		TokenExpiry: time.Hour,
 	}
 
-	token, expiresAt, err := GenerateJWT(cfg, "user123", "testuser")
+	token, expiresAt, err := GenerateJWTWithSession(cfg, "user123", "testuser", "")
 	if err != nil {
-		t.Fatalf("GenerateJWT() error = %v", err)
+		t.Fatalf("GenerateJWTWithSession() error = %v", err)
 	}
 
 	if token == "" {
-		t.Error("GenerateJWT() returned empty token")
+		t.Error("GenerateJWTWithSession() returned empty token")
 	}
 
 	// Token should have 3 parts (header.payload.signature)
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		t.Errorf("GenerateJWT() token has %d parts, want 3", len(parts))
+		t.Errorf("GenerateJWTWithSession() token has %d parts, want 3", len(parts))
 	}
 
 	// ExpiresAt should be approximately 1 hour from now
 	expectedExpiry := time.Now().Add(time.Hour)
 	if expiresAt.Before(expectedExpiry.Add(-time.Minute)) || expiresAt.After(expectedExpiry.Add(time.Minute)) {
-		t.Errorf("GenerateJWT() expiresAt = %v, want approximately %v", expiresAt, expectedExpiry)
+		t.Errorf("GenerateJWTWithSession() expiresAt = %v, want approximately %v", expiresAt, expectedExpiry)
 	}
 }
 
@@ -105,9 +105,9 @@ func TestGenerateJWTNoSecret(t *testing.T) {
 		JWTSecret: "",
 	}
 
-	_, _, err := GenerateJWT(cfg, "user123", "testuser")
+	_, _, err := GenerateJWTWithSession(cfg, "user123", "testuser", "")
 	if err == nil {
-		t.Error("GenerateJWT() should return error when JWTSecret is empty")
+		t.Error("GenerateJWTWithSession() should return error when JWTSecret is empty")
 	}
 }
 
@@ -118,9 +118,9 @@ func TestValidateJWT(t *testing.T) {
 		TokenExpiry: time.Hour,
 	}
 
-	token, _, err := GenerateJWT(cfg, "user123", "testuser")
+	token, _, err := GenerateJWTWithSession(cfg, "user123", "testuser", "")
 	if err != nil {
-		t.Fatalf("GenerateJWT() error = %v", err)
+		t.Fatalf("GenerateJWTWithSession() error = %v", err)
 	}
 
 	claims, err := ValidateJWT(cfg, token)
@@ -169,9 +169,9 @@ func TestValidateJWTWrongSecret(t *testing.T) {
 		TokenExpiry: time.Hour,
 	}
 
-	token, _, err := GenerateJWT(cfg, "user123", "testuser")
+	token, _, err := GenerateJWTWithSession(cfg, "user123", "testuser", "")
 	if err != nil {
-		t.Fatalf("GenerateJWT() error = %v", err)
+		t.Fatalf("GenerateJWTWithSession() error = %v", err)
 	}
 
 	wrongCfg := &Config{
@@ -191,9 +191,9 @@ func TestValidateJWTExpired(t *testing.T) {
 		TokenExpiry: -time.Hour, // Expired 1 hour ago
 	}
 
-	token, _, err := GenerateJWT(cfg, "user123", "testuser")
+	token, _, err := GenerateJWTWithSession(cfg, "user123", "testuser", "")
 	if err != nil {
-		t.Fatalf("GenerateJWT() error = %v", err)
+		t.Fatalf("GenerateJWTWithSession() error = %v", err)
 	}
 
 	_, err = ValidateJWT(cfg, token)

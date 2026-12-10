@@ -326,8 +326,13 @@ func (h *Handler) handleRecoveryComplete(w http.ResponseWriter, r *http.Request)
 		h.errorResponse(w, http.StatusInternalServerError, "recovery failed")
 		return
 	}
-	identityPubkey, hasIdentity := h.resolveSigningPubkey(r.Context(), record.UserID)
-	if !hasIdentity || subtle.ConstantTimeCompare([]byte(identityPubkey), []byte(pubkey)) != 1 {
+	identityPubkey, err := h.resolveSigningPubkey(r.Context(), record.UserID)
+	if err != nil {
+		slog.Error("recovery: failed to resolve identity key", "error", err, "user_id", record.UserID)
+		h.errorResponse(w, http.StatusInternalServerError, "recovery failed")
+		return
+	}
+	if identityPubkey == "" || subtle.ConstantTimeCompare([]byte(identityPubkey), []byte(pubkey)) != 1 {
 		slog.Warn("recovery proof did not come from the account's identity key",
 			"user_id", record.UserID, "proved", safePubkeyPrefix(pubkey),
 			"owns_some_key", ownsPubkey(keys, pubkey))

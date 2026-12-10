@@ -335,6 +335,12 @@ func (h *Handler) SetLimiter(l ratelimit.Limiter) { h.limiter = l }
 // checks that field before consulting the hasher.
 func (h *Handler) SetIPHasher(ih *ratelimit.IPHasher) { h.ipHasher = ih }
 
+// handleRetired answers API routes that no longer exist. They stay registered so
+// that the web UI's catch-all does not answer them with a page.
+func (h *Handler) handleRetired(w http.ResponseWriter, r *http.Request) {
+	h.errorResponse(w, http.StatusGone, "this endpoint has been retired")
+}
+
 // RegisterRoutes registers all HTTP routes
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	// Health endpoints
@@ -352,12 +358,12 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/keys", h.handleKeys)
 
 	// Policy management
-	mux.HandleFunc("/api/v1/policies", h.handlePolicies)
-	mux.HandleFunc("/api/v1/policies/", h.handlePolicyByID)
+	mux.HandleFunc("/api/v1/policies", h.handleRetired)
+	mux.HandleFunc("/api/v1/policies/", h.handleRetired)
 
 	// Token management
-	mux.HandleFunc("/api/v1/tokens", h.handleTokens)
-	mux.HandleFunc("/api/v1/tokens/", h.handleTokenByID)
+	mux.HandleFunc("/api/v1/tokens", h.handleRetired)
+	mux.HandleFunc("/api/v1/tokens/", h.handleRetired)
 
 	// Pending requests (authorization)
 	mux.HandleFunc("/api/v1/requests", h.handleRequests)
@@ -861,6 +867,12 @@ func (h *Handler) handleCreateProxyKey(w http.ResponseWriter, r *http.Request, r
 	uri, err := bunker.Parse(req.BunkerURI)
 	if err != nil {
 		h.errorResponse(w, http.StatusBadRequest, "invalid bunker URI: "+err.Error())
+		return
+	}
+
+	// Only a remote upstream is supported. Every use is checked again.
+	if err := h.signer.RequireRemoteUpstream(r.Context(), uri.SignerPubkey); err != nil {
+		h.errorResponse(w, http.StatusForbidden, err.Error())
 		return
 	}
 
@@ -1557,456 +1569,7 @@ func (h *Handler) handleUpdatePermissionName(w http.ResponseWriter, r *http.Requ
 
 // Policy management endpoints
 
-type CreatePolicyRequest struct {
-	Name        string            `json:"name"`
-	Description string            `json:"description,omitempty"`
-	Rules       []PolicyRuleInput `json:"rules"`
-	ExpiresAt   *time.Time        `json:"expires_at,omitempty"`
-}
-
-type PolicyRuleInput struct {
-	Method       string `json:"method"`
-	AllowedKinds []int  `json:"allowed_kinds,omitempty"`
-	MaxUsage     int    `json:"max_usage,omitempty"`
-}
-
-type PolicyResponse struct {
-	ID          string                `json:"id"`
-	Name        string                `json:"name"`
-	Description string                `json:"description,omitempty"`
-	Rules       []*storage.PolicyRule `json:"rules"`
-	ExpiresAt   *time.Time            `json:"expires_at,omitempty"`
-	CreatedAt   time.Time             `json:"created_at"`
-}
-
-func (h *Handler) handlePolicies(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		h.handleListPolicies(w, r)
-	case http.MethodPost:
-		h.handleCreatePolicy(w, r)
-	default:
-		h.errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
-	}
-}
-
-func (h *Handler) handlePolicyByID(w http.ResponseWriter, r *http.Request) {
-	path := strings.TrimPrefix(r.URL.Path, "/api/v1/policies/")
-	if path == "" {
-		h.errorResponse(w, http.StatusBadRequest, "missing policy id")
-		return
-	}
-
-	policyID := path
-
-	switch r.Method {
-	case http.MethodGet:
-		h.handleGetPolicy(w, r, policyID)
-	case http.MethodDelete:
-		h.handleDeletePolicy(w, r, policyID)
-	default:
-		h.errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
-	}
-}
-
-func (h *Handler) handleListPolicies(w http.ResponseWriter, r *http.Request) {
-	policies, err := h.storage.ListPolicies(r.Context())
-	if err != nil {
-		h.errorResponse(w, http.StatusInternalServerError, "failed to list policies")
-		return
-	}
-
-	response := make([]PolicyResponse, len(policies))
-	for i, p := range policies {
-		response[i] = PolicyResponse{
-			ID:          p.ID,
-			Name:        p.Name,
-			Description: p.Description,
-			Rules:       p.Rules,
-			ExpiresAt:   p.ExpiresAt,
-			CreatedAt:   p.CreatedAt,
-		}
-	}
-	h.jsonResponse(w, http.StatusOK, response)
-}
-
-func (h *Handler) handleCreatePolicy(w http.ResponseWriter, r *http.Request) {
-	var req CreatePolicyRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		h.errorResponse(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-
-	if req.Name == "" {
-		h.errorResponse(w, http.StatusBadRequest, "name is required")
-		return
-	}
-
-	if len(req.Rules) == 0 {
-		h.errorResponse(w, http.StatusBadRequest, "at least one rule is required")
-		return
-	}
-
-	policyID := generateID()
-	rules := make([]*storage.PolicyRule, len(req.Rules))
-	for i, r := range req.Rules {
-		rules[i] = &storage.PolicyRule{
-			ID:           generateID(),
-			PolicyID:     policyID,
-			Method:       r.Method,
-			AllowedKinds: r.AllowedKinds,
-			MaxUsage:     r.MaxUsage,
-			CurrentUsage: 0,
-		}
-	}
-
-	policy := &storage.Policy{
-		ID:          policyID,
-		Name:        req.Name,
-		Description: req.Description,
-		Rules:       rules,
-		ExpiresAt:   req.ExpiresAt,
-		CreatedAt:   time.Now(),
-	}
-
-	if err := h.storage.CreatePolicy(r.Context(), policy); err != nil {
-		h.errorResponse(w, http.StatusInternalServerError, "failed to create policy")
-		return
-	}
-
-	slog.Info("created policy", "id", policy.ID, "name", policy.Name, "rules", len(rules))
-
-	h.jsonResponse(w, http.StatusCreated, PolicyResponse{
-		ID:          policy.ID,
-		Name:        policy.Name,
-		Description: policy.Description,
-		Rules:       policy.Rules,
-		ExpiresAt:   policy.ExpiresAt,
-		CreatedAt:   policy.CreatedAt,
-	})
-}
-
-func (h *Handler) handleGetPolicy(w http.ResponseWriter, r *http.Request, id string) {
-	policy, err := h.storage.GetPolicy(r.Context(), id)
-	if err != nil {
-		if err == storage.ErrPolicyNotFound {
-			h.errorResponse(w, http.StatusNotFound, "policy not found")
-			return
-		}
-		h.errorResponse(w, http.StatusInternalServerError, "failed to get policy")
-		return
-	}
-
-	h.jsonResponse(w, http.StatusOK, PolicyResponse{
-		ID:          policy.ID,
-		Name:        policy.Name,
-		Description: policy.Description,
-		Rules:       policy.Rules,
-		ExpiresAt:   policy.ExpiresAt,
-		CreatedAt:   policy.CreatedAt,
-	})
-}
-
-func (h *Handler) handleDeletePolicy(w http.ResponseWriter, r *http.Request, id string) {
-	if err := h.storage.DeletePolicy(r.Context(), id); err != nil {
-		if err == storage.ErrPolicyNotFound {
-			h.errorResponse(w, http.StatusNotFound, "policy not found")
-			return
-		}
-		h.errorResponse(w, http.StatusInternalServerError, "failed to delete policy")
-		return
-	}
-
-	slog.Info("deleted policy", "id", id)
-	w.WriteHeader(http.StatusNoContent)
-}
-
 // Token management endpoints
-
-type CreateTokenRequest struct {
-	PolicyID   string     `json:"policy_id"`
-	KeyID      string     `json:"key_id"`
-	ClientName string     `json:"client_name,omitempty"`
-	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
-}
-
-type TokenResponse struct {
-	ID         string     `json:"id"`
-	PolicyID   string     `json:"policy_id"`
-	KeyID      string     `json:"key_id"`
-	ClientName string     `json:"client_name,omitempty"`
-	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
-	RedeemedAt *time.Time `json:"redeemed_at,omitempty"`
-	RedeemedBy string     `json:"redeemed_by,omitempty"`
-	CreatedAt  time.Time  `json:"created_at"`
-}
-
-func (h *Handler) handleTokens(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		h.handleListTokens(w, r)
-	case http.MethodPost:
-		h.handleCreateToken(w, r)
-	default:
-		h.errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
-	}
-}
-
-func (h *Handler) handleTokenByID(w http.ResponseWriter, r *http.Request) {
-	path := strings.TrimPrefix(r.URL.Path, "/api/v1/tokens/")
-	parts := strings.Split(path, "/")
-
-	if len(parts) == 0 || parts[0] == "" {
-		h.errorResponse(w, http.StatusBadRequest, "missing token id")
-		return
-	}
-
-	tokenID := parts[0]
-
-	// Check for /redeem action
-	if len(parts) >= 2 && parts[1] == "redeem" {
-		if r.Method == http.MethodPost {
-			h.handleRedeemToken(w, r, tokenID)
-			return
-		}
-		h.errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-
-	switch r.Method {
-	case http.MethodGet:
-		h.handleGetToken(w, r, tokenID)
-	case http.MethodDelete:
-		h.handleDeleteToken(w, r, tokenID)
-	default:
-		h.errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
-	}
-}
-
-func (h *Handler) handleListTokens(w http.ResponseWriter, r *http.Request) {
-	keyID := r.URL.Query().Get("key_id")
-	if keyID == "" {
-		h.errorResponse(w, http.StatusBadRequest, "key_id query parameter required")
-		return
-	}
-
-	tokens, err := h.storage.ListTokens(r.Context(), keyID)
-	if err != nil {
-		h.errorResponse(w, http.StatusInternalServerError, "failed to list tokens")
-		return
-	}
-
-	response := make([]TokenResponse, len(tokens))
-	for i, t := range tokens {
-		response[i] = TokenResponse{
-			ID:         t.ID,
-			PolicyID:   t.PolicyID,
-			KeyID:      t.KeyID,
-			ClientName: t.ClientName,
-			ExpiresAt:  t.ExpiresAt,
-			RedeemedAt: t.RedeemedAt,
-			RedeemedBy: t.RedeemedBy,
-			CreatedAt:  t.CreatedAt,
-		}
-	}
-	h.jsonResponse(w, http.StatusOK, response)
-}
-
-func (h *Handler) handleCreateToken(w http.ResponseWriter, r *http.Request) {
-	var req CreateTokenRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		h.errorResponse(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-
-	if req.PolicyID == "" {
-		h.errorResponse(w, http.StatusBadRequest, "policy_id is required")
-		return
-	}
-
-	if req.KeyID == "" {
-		h.errorResponse(w, http.StatusBadRequest, "key_id is required")
-		return
-	}
-
-	// Verify policy exists
-	if _, err := h.storage.GetPolicy(r.Context(), req.PolicyID); err != nil {
-		if err == storage.ErrPolicyNotFound {
-			h.errorResponse(w, http.StatusBadRequest, "policy not found")
-			return
-		}
-		h.errorResponse(w, http.StatusInternalServerError, "failed to verify policy")
-		return
-	}
-
-	// Verify key exists
-	if _, err := h.storage.GetKey(r.Context(), req.KeyID); err != nil {
-		if err == storage.ErrKeyNotFound {
-			h.errorResponse(w, http.StatusBadRequest, "key not found")
-			return
-		}
-		h.errorResponse(w, http.StatusInternalServerError, "failed to verify key")
-		return
-	}
-
-	token := &storage.Token{
-		ID:         generateID(),
-		PolicyID:   req.PolicyID,
-		KeyID:      req.KeyID,
-		ClientName: req.ClientName,
-		ExpiresAt:  req.ExpiresAt,
-		CreatedAt:  time.Now(),
-	}
-
-	if err := h.storage.CreateToken(r.Context(), token); err != nil {
-		h.errorResponse(w, http.StatusInternalServerError, "failed to create token")
-		return
-	}
-
-	slog.Info("created token", "id", token.ID, "policy", token.PolicyID, "key", token.KeyID)
-
-	h.jsonResponse(w, http.StatusCreated, TokenResponse{
-		ID:         token.ID,
-		PolicyID:   token.PolicyID,
-		KeyID:      token.KeyID,
-		ClientName: token.ClientName,
-		ExpiresAt:  token.ExpiresAt,
-		CreatedAt:  token.CreatedAt,
-	})
-}
-
-func (h *Handler) handleGetToken(w http.ResponseWriter, r *http.Request, id string) {
-	token, err := h.storage.GetToken(r.Context(), id)
-	if err != nil {
-		if err == storage.ErrTokenNotFound {
-			h.errorResponse(w, http.StatusNotFound, "token not found")
-			return
-		}
-		h.errorResponse(w, http.StatusInternalServerError, "failed to get token")
-		return
-	}
-
-	h.jsonResponse(w, http.StatusOK, TokenResponse{
-		ID:         token.ID,
-		PolicyID:   token.PolicyID,
-		KeyID:      token.KeyID,
-		ClientName: token.ClientName,
-		ExpiresAt:  token.ExpiresAt,
-		RedeemedAt: token.RedeemedAt,
-		RedeemedBy: token.RedeemedBy,
-		CreatedAt:  token.CreatedAt,
-	})
-}
-
-type RedeemTokenRequest struct {
-	RedeemerPubkey string `json:"redeemer_pubkey"`
-}
-
-func (h *Handler) handleRedeemToken(w http.ResponseWriter, r *http.Request, tokenID string) {
-	var req RedeemTokenRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		h.errorResponse(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-
-	if len(req.RedeemerPubkey) != 64 {
-		h.errorResponse(w, http.StatusBadRequest, "invalid redeemer_pubkey format")
-		return
-	}
-
-	token, err := h.storage.RedeemToken(r.Context(), tokenID, req.RedeemerPubkey)
-	if err != nil {
-		switch err {
-		case storage.ErrTokenNotFound:
-			h.errorResponse(w, http.StatusNotFound, "token not found")
-		case storage.ErrTokenRedeemed:
-			h.errorResponse(w, http.StatusConflict, "token already redeemed")
-		case storage.ErrTokenExpired:
-			h.errorResponse(w, http.StatusGone, "token expired")
-		default:
-			h.errorResponse(w, http.StatusInternalServerError, "failed to redeem token")
-		}
-		return
-	}
-
-	// Get the policy to apply permissions
-	policy, err := h.storage.GetPolicy(r.Context(), token.PolicyID)
-	if err != nil {
-		h.errorResponse(w, http.StatusInternalServerError, "failed to get policy")
-		return
-	}
-
-	// Get the key to get the full pubkey
-	key, err := h.storage.GetKey(r.Context(), token.KeyID)
-	if err != nil {
-		h.errorResponse(w, http.StatusInternalServerError, "failed to get key")
-		return
-	}
-
-	// Create permission from policy rules
-	methods := make([]string, 0, len(policy.Rules))
-	var allowedKinds []int
-	for _, rule := range policy.Rules {
-		methods = append(methods, rule.Method)
-		if len(rule.AllowedKinds) > 0 {
-			allowedKinds = append(allowedKinds, rule.AllowedKinds...)
-		}
-	}
-
-	// Always add "connect" method
-	hasConnect := false
-	for _, m := range methods {
-		if m == "connect" {
-			hasConnect = true
-			break
-		}
-	}
-	if !hasConnect {
-		methods = append(methods, "connect")
-	}
-
-	perm := &storage.Permission{
-		KeyID:        key.Pubkey,
-		UserPubkey:   req.RedeemerPubkey,
-		Methods:      methods,
-		AllowedKinds: allowedKinds,
-		ExpiresAt:    policy.ExpiresAt,
-		PolicyID:     policy.ID, // Track source policy for usage limits
-	}
-
-	if err := h.storage.SetPermission(r.Context(), perm); err != nil {
-		h.setPermissionFailed(w, perm.KeyID, perm.UserPubkey, err)
-		return
-	}
-
-	slog.Info("token redeemed",
-		"token", tokenID,
-		"redeemer", req.RedeemerPubkey[:16]+"...",
-		"key", token.KeyID,
-		"methods", methods,
-	)
-
-	h.jsonResponse(w, http.StatusOK, map[string]interface{}{
-		"message":    "token redeemed successfully",
-		"key_pubkey": key.Pubkey,
-		"methods":    methods,
-		"expires_at": policy.ExpiresAt,
-	})
-}
-
-func (h *Handler) handleDeleteToken(w http.ResponseWriter, r *http.Request, id string) {
-	if err := h.storage.DeleteToken(r.Context(), id); err != nil {
-		if err == storage.ErrTokenNotFound {
-			h.errorResponse(w, http.StatusNotFound, "token not found")
-			return
-		}
-		h.errorResponse(w, http.StatusInternalServerError, "failed to delete token")
-		return
-	}
-
-	slog.Info("deleted token", "id", id)
-	w.WriteHeader(http.StatusNoContent)
-}
 
 // Pending request (authorization) endpoints
 
@@ -3022,9 +2585,10 @@ func (h *Handler) hasLiveSession(ctx context.Context, userID string) bool {
 }
 
 // resolveSigningPubkey returns the user's canonical signing pubkey under the
-// Option A identity model: the key flagged IsPrimary. The bool is false when the
-// user has no signing keys, in which case the caller should fall back to the
-// derived platform pubkey (user.Pubkey) so the identity is never empty.
+// Option A identity model: the key flagged IsPrimary. It is "" only when the user
+// has no signing keys; the identity is then the derived platform pubkey (see
+// identityPubkey). When storage cannot answer it returns the error, never "":
+// falling back then would give the account a different identity.
 //
 // This used to mean "the key whose Name is 'Primary', else the oldest key".
 // Name is a display string the user can edit, so a rename silently moved both
@@ -3036,10 +2600,13 @@ func (h *Handler) hasLiveSession(ctx context.Context, userID string) bool {
 // The oldest-key fallback is retained ONLY for rows the backfill could not
 // reach — a key with no owner_id, or a storage backend that has not run the
 // migration. It is a safety net, not the selection rule.
-func (h *Handler) resolveSigningPubkey(ctx context.Context, userID string) (string, bool) {
+func (h *Handler) resolveSigningPubkey(ctx context.Context, userID string) (string, error) {
 	keys, err := h.storage.ListKeys(ctx, userID)
-	if err != nil || len(keys) == 0 {
-		return "", false
+	if err != nil {
+		return "", fmt.Errorf("list signing keys: %w", err)
+	}
+	if len(keys) == 0 {
+		return "", nil
 	}
 	chosen := keys[len(keys)-1] // oldest key (last in DESC list)
 	for _, k := range keys {
@@ -3048,10 +2615,19 @@ func (h *Handler) resolveSigningPubkey(ctx context.Context, userID string) (stri
 			break
 		}
 	}
-	if chosen.Pubkey == "" {
-		return "", false
+	return chosen.Pubkey, nil
+}
+
+// identityPubkey is the pubkey an account is known by to every Cloistr service:
+// its signing key, or with no keys the platform pubkey the signer derives from
+// the account ID. Services grant access on this answer, so it must only ever be
+// a pubkey the signer itself can vouch for. The pubkey column of the account row
+// is not one: never report or act on it as identity.
+func (h *Handler) identityPubkey(ctx context.Context, userID string) (string, error) {
+	if pk, err := h.resolveSigningPubkey(ctx, userID); err != nil || pk != "" {
+		return pk, err
 	}
-	return chosen.Pubkey, true
+	return h.storage.DeriveUserPubkey(ctx, userID)
 }
 
 // reconcilePlatformIdentity makes the user's signing key the sole platform
@@ -3063,15 +2639,24 @@ func (h *Handler) resolveSigningPubkey(ctx context.Context, userID string) (stri
 // keys, and RemovePlatformUser is guarded against removing a pubkey that still
 // holds service grants.
 func (h *Handler) reconcilePlatformIdentity(ctx context.Context, user *storage.User) {
-	signingPubkey, hasKey := h.resolveSigningPubkey(ctx, user.ID)
-	if !hasKey {
+	signingPubkey, err := h.resolveSigningPubkey(ctx, user.ID)
+	if err != nil {
+		slog.Warn("reconcile: failed to resolve signing pubkey", "error", err, "user_id", user.ID)
+		return
+	}
+	if signingPubkey == "" {
 		return
 	}
 	if err := h.storage.EnsurePlatformUser(ctx, signingPubkey); err != nil {
 		slog.Warn("reconcile: failed to ensure signing platform user", "error", err, "user_id", user.ID)
 	}
-	if user.Pubkey != "" && user.Pubkey != signingPubkey {
-		if err := h.storage.RemovePlatformUser(ctx, user.Pubkey); err != nil {
+	derived, err := h.storage.DeriveUserPubkey(ctx, user.ID)
+	if err != nil {
+		slog.Warn("reconcile: failed to derive platform pubkey", "error", err, "user_id", user.ID)
+		return
+	}
+	if derived != signingPubkey {
+		if err := h.storage.RemovePlatformUser(ctx, derived); err != nil {
 			slog.Warn("reconcile: failed to de-register derived platform pubkey", "error", err, "user_id", user.ID)
 		}
 	}
@@ -3104,11 +2689,11 @@ func (h *Handler) handleUserMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Option A identity model: the canonical pubkey is the user's signing key.
-	// Fall back to the derived platform pubkey only when the user has no keys.
-	signingPubkey := user.Pubkey
-	if pk, ok := h.resolveSigningPubkey(r.Context(), user.ID); ok {
-		signingPubkey = pk
+	signingPubkey, err := h.identityPubkey(r.Context(), user.ID)
+	if err != nil {
+		slog.Error("users/me: identity pubkey", "user_id", user.ID, "error", err)
+		h.errorResponse(w, http.StatusInternalServerError, "failed to resolve identity")
+		return
 	}
 
 	h.jsonResponse(w, http.StatusOK, UserResponse{
@@ -3633,12 +3218,11 @@ func (h *Handler) validateAuthHeader(r *http.Request) (*auth.JWTClaims, error) {
 // other Cloistr service authenticates against. Only a definitive
 // ErrSessionNotFound — the record is gone or expired — rejects.
 //
-// A token with no SessionID is allowed through: auth.GenerateJWT issues those
-// for the admin pubkey path (internal/web), which has no session row to check.
-// Every real user login path uses GenerateJWTWithSession.
+// A token with no SessionID is refused: every sign-in creates a session row,
+// and a token without one could not be ended.
 func (h *Handler) ensureSessionLive(ctx context.Context, claims *auth.JWTClaims) error {
 	if claims == nil || claims.SessionID == "" {
-		return nil
+		return auth.ErrInvalidToken
 	}
 
 	_, err := h.storage.GetUserSession(ctx, claims.SessionID)
@@ -5554,7 +5138,7 @@ func (h *Handler) handleGetFrostKey(w http.ResponseWriter, r *http.Request, id s
 	}
 
 	// Verify ownership
-	if key.OwnerID != "" && key.OwnerID != claims.UserID {
+	if !h.mayUseFrostKey(r.Context(), claims, key) {
 		h.errorResponse(w, http.StatusForbidden, "not authorized to access this FROST key")
 		return
 	}
@@ -5619,7 +5203,7 @@ func (h *Handler) handleDeleteFrostKey(w http.ResponseWriter, r *http.Request, i
 	}
 
 	// Verify ownership
-	if key.OwnerID != "" && key.OwnerID != claims.UserID {
+	if !h.mayUseFrostKey(r.Context(), claims, key) {
 		h.errorResponse(w, http.StatusForbidden, "not authorized to delete this FROST key")
 		return
 	}
@@ -5634,7 +5218,27 @@ func (h *Handler) handleDeleteFrostKey(w http.ResponseWriter, r *http.Request, i
 	h.jsonResponse(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
+// mayUseFrostKey: the key's owner may; a key with no owner (made by distributed
+// key generation) is the operator's, so only an admin may.
+func (h *Handler) mayUseFrostKey(ctx context.Context, claims *auth.JWTClaims, key *storage.FrostKey) bool {
+	if key.OwnerID == "" {
+		return h.isAdminClaims(ctx, claims)
+	}
+	return key.OwnerID == claims.UserID
+}
+
 func (h *Handler) handleFrostKeyShares(w http.ResponseWriter, r *http.Request, keyID string) {
+	claims, err := h.validateAuthHeader(r)
+	if err != nil {
+		h.errorResponse(w, http.StatusUnauthorized, "invalid or missing token")
+		return
+	}
+	key, err := h.storage.GetFrostKey(r.Context(), keyID)
+	if err != nil || !h.mayUseFrostKey(r.Context(), claims, key) {
+		h.errorResponse(w, http.StatusNotFound, "FROST key not found")
+		return
+	}
+
 	shares, err := h.storage.ListFrostShares(r.Context(), keyID)
 	if err != nil {
 		h.errorResponse(w, http.StatusInternalServerError, "failed to list shares")
@@ -5678,7 +5282,7 @@ func (h *Handler) handleExportFrostShare(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	if key.OwnerID != "" && key.OwnerID != claims.UserID {
+	if !h.mayUseFrostKey(r.Context(), claims, key) {
 		h.errorResponse(w, http.StatusNotFound, "FROST key not found")
 		return
 	}
@@ -5746,7 +5350,7 @@ func (h *Handler) handleFrostSign(w http.ResponseWriter, r *http.Request, keyID 
 		h.errorResponse(w, http.StatusInternalServerError, "failed to load key")
 		return
 	}
-	if frostKey.OwnerID != "" && frostKey.OwnerID != claims.UserID {
+	if !h.mayUseFrostKey(r.Context(), claims, frostKey) {
 		h.errorResponse(w, http.StatusNotFound, "FROST key not found")
 		return
 	}
@@ -6190,6 +5794,14 @@ type InitDKGRequest struct {
 }
 
 func (h *Handler) handleFrostDKG(w http.ResponseWriter, r *http.Request) {
+	// Creates and reads the operator's own multi-signer keys: admin only.
+	if claims, err := h.validateAuthHeader(r); err != nil {
+		h.errorResponse(w, http.StatusUnauthorized, "invalid or missing token")
+		return
+	} else if !h.isAdminClaims(r.Context(), claims) {
+		h.errorResponse(w, http.StatusForbidden, "admin access required")
+		return
+	}
 	if h.distributedDKG == nil {
 		h.errorResponse(w, http.StatusServiceUnavailable, "distributed DKG not enabled")
 		return
@@ -6285,6 +5897,14 @@ func (h *Handler) handleInitDKGSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleFrostDKGByID(w http.ResponseWriter, r *http.Request) {
+	// Creates and reads the operator's own multi-signer keys: admin only.
+	if claims, err := h.validateAuthHeader(r); err != nil {
+		h.errorResponse(w, http.StatusUnauthorized, "invalid or missing token")
+		return
+	} else if !h.isAdminClaims(r.Context(), claims) {
+		h.errorResponse(w, http.StatusForbidden, "admin access required")
+		return
+	}
 	if h.distributedDKG == nil {
 		h.errorResponse(w, http.StatusServiceUnavailable, "distributed DKG not enabled")
 		return

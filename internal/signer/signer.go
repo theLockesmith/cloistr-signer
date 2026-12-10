@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -1248,6 +1249,30 @@ func (s *Signer) shouldProxyMethod(method string) bool {
 	}
 }
 
+var errUpstreamOnThisSigner = errors.New("a proxy key cannot use a key held by this signer")
+
+// RequireRemoteUpstream refuses a proxy whose upstream key is held by this
+// signer, whoever owns it and whichever replica has it loaded. Only a remote
+// upstream applies its own grants to the proxy, so only that is supported. If
+// storage cannot say, the answer is no.
+func (s *Signer) RequireRemoteUpstream(ctx context.Context, pubkey string) error {
+	pubkey = strings.ToLower(pubkey)
+	if _, err := s.storage.GetKeyByPubkey(ctx, pubkey); !errors.Is(err, storage.ErrKeyNotFound) {
+		return errUpstreamOnThisSigner
+	}
+	if _, err := s.storage.GetFrostKeyByPubkey(ctx, pubkey); !errors.Is(err, storage.ErrFrostKeyNotFound) {
+		return errUpstreamOnThisSigner
+	}
+	s.keysLock.RLock()
+	defer s.keysLock.RUnlock()
+	_, loaded := s.keys[pubkey]
+	_, threshold := s.frostKeys[pubkey]
+	if loaded || threshold {
+		return errUpstreamOnThisSigner
+	}
+	return nil
+}
+
 // handleProxyRequest forwards a request to the upstream signer
 // clientPubkey is the original client that initiated the request (for audit trail)
 func (s *Signer) handleProxyRequest(ctx context.Context, targetPubkey, privateKey, bunkerURI string, req *NIP46Request, clientPubkey string) (string, error) {
@@ -1257,28 +1282,8 @@ func (s *Signer) handleProxyRequest(ctx context.Context, targetPubkey, privateKe
 		return "", fmt.Errorf("failed to parse bunker URI: %w", err)
 	}
 
-	// Check if the upstream key is local (same signer instance)
-	// If so, handle directly without a relay round-trip
-	if upstreamPrivkey, isLocal := s.keys[uri.SignerPubkey]; isLocal {
-		slog.Info("internal proxy: handling locally",
-			"method", req.Method,
-			"proxy", targetPubkey[:16]+"...",
-			"upstream", uri.SignerPubkey[:16]+"...",
-			"original_client", clientPubkey[:16]+"...",
-		)
-		return s.handleInternalProxy(ctx, uri.SignerPubkey, upstreamPrivkey, targetPubkey, req, clientPubkey)
-	}
-
-	// Check if the upstream key is a FROST key (local threshold signing)
-	if frostKeyID, isFrost := s.frostKeys[uri.SignerPubkey]; isFrost {
-		slog.Info("internal proxy: handling via FROST",
-			"method", req.Method,
-			"proxy", targetPubkey[:16]+"...",
-			"upstream_frost", uri.SignerPubkey[:16]+"...",
-			"frost_key_id", frostKeyID[:16]+"...",
-			"original_client", clientPubkey[:16]+"...",
-		)
-		return s.handleFrostProxy(ctx, uri.SignerPubkey, frostKeyID, targetPubkey, req, clientPubkey)
+	if err := s.RequireRemoteUpstream(ctx, uri.SignerPubkey); err != nil {
+		return "", err
 	}
 
 	// Get or create connection to upstream using the proxy key's persistent keypair
@@ -1303,111 +1308,6 @@ func (s *Signer) handleProxyRequest(ctx context.Context, targetPubkey, privateKe
 	return response.Result, nil
 }
 
-// handleInternalProxy handles proxy requests when the upstream key is on the same signer instance.
-// This avoids the relay round-trip and handles requests directly.
-// originalClient is the original requester (for audit trail through the proxy chain)
-func (s *Signer) handleInternalProxy(ctx context.Context, upstreamPubkey, upstreamPrivkey, proxyPubkey string, req *NIP46Request, originalClient string) (string, error) {
-	// Create a "virtual" permission for the proxy key accessing the upstream key
-	// The proxy key is pre-authorized with full access to the upstream
-	// DelegatePubkey tracks the original client through the proxy chain
-	perm := &storage.Permission{
-		KeyID:          upstreamPubkey,
-		UserPubkey:     proxyPubkey,
-		Methods:        []string{"sign_event", "nip04_encrypt", "nip04_decrypt", "nip44_encrypt", "nip44_decrypt", "cloistr_ecdh_tag", "get_public_key"},
-		DelegatePubkey: originalClient, // Track original requester for audit
-	}
-
-	// Handle the request directly using the upstream key
-	switch req.Method {
-	case "sign_event":
-		// Proxy path: no client_pubkey context for upstream cosign (FROST keys
-		// aren't supported behind proxies in v1); pass empty and the FROST
-		// dispatch surfaces the missing-context error clearly.
-		return s.handleSignEvent(ctx, upstreamPubkey, upstreamPrivkey, "", req.Params, perm)
-	case "nip04_encrypt":
-		return s.handleNIP04Encrypt(ctx, upstreamPubkey, upstreamPrivkey, req.Params)
-	case "nip04_decrypt":
-		return s.handleNIP04Decrypt(upstreamPrivkey, req.Params)
-	case "nip44_encrypt":
-		return s.handleNIP44Encrypt(upstreamPrivkey, req.Params)
-	case "nip44_decrypt":
-		return s.handleNIP44Decrypt(upstreamPrivkey, req.Params)
-	case "get_public_key":
-		return upstreamPubkey, nil
-	default:
-		return "", fmt.Errorf("method %s not supported for internal proxy", req.Method)
-	}
-}
-
-// handleFrostProxy handles proxy requests when the upstream key is a FROST threshold key.
-// FROST keys support signing but not encryption (no single private key for NIP-04/44).
-func (s *Signer) handleFrostProxy(ctx context.Context, upstreamPubkey, frostKeyID, proxyPubkey string, req *NIP46Request, originalClient string) (string, error) {
-	if s.frostCoordinator == nil {
-		return "", errors.New("FROST coordinator not available")
-	}
-
-	switch req.Method {
-	case "sign_event":
-		return s.handleFrostSignEvent(ctx, upstreamPubkey, frostKeyID, req.Params, originalClient)
-	case "get_public_key":
-		return upstreamPubkey, nil
-	default:
-		// FROST keys don't support encryption methods - no single private key
-		return "", fmt.Errorf("method %s not supported for FROST keys (no private key for encryption)", req.Method)
-	}
-}
-
-// handleFrostSignEvent signs an event using FROST threshold signatures
-func (s *Signer) handleFrostSignEvent(ctx context.Context, targetPubkey, frostKeyID string, params []string, originalClient string) (string, error) {
-	if len(params) < 1 {
-		return "", errors.New("missing event parameter")
-	}
-
-	var event nostr.Event
-	if err := json.Unmarshal([]byte(params[0]), &event); err != nil {
-		return "", fmt.Errorf("invalid event: %w", err)
-	}
-
-	// Set the pubkey
-	event.PubKey = targetPubkey
-
-	// Generate event ID (SHA256 hash of serialized event)
-	eventHash := event.GetID()
-	hashBytes, err := hex.DecodeString(eventHash)
-	if err != nil {
-		return "", fmt.Errorf("failed to decode event hash: %w", err)
-	}
-
-	// Sign using FROST coordinator
-	signature, err := s.frostCoordinator.SignEvent(ctx, frostKeyID, hashBytes)
-	if err != nil {
-		slog.Error("FROST signing failed via proxy",
-			"error", err,
-			"frost_key_id", frostKeyID[:16]+"...",
-			"original_client", originalClient[:16]+"...",
-		)
-		return "", fmt.Errorf("FROST signing failed: %w", err)
-	}
-
-	// Set the signature on the event
-	event.ID = eventHash
-	event.Sig = signature
-
-	slog.Info("FROST signed event via proxy",
-		"event_id", eventHash[:16]+"...",
-		"kind", event.Kind,
-		"frost_key", targetPubkey[:16]+"...",
-		"original_client", originalClient[:16]+"...",
-	)
-
-	// Return signed event as JSON
-	data, err := json.Marshal(event)
-	if err != nil {
-		return "", err
-	}
-	return string(data), nil
-}
-
 // getUpstreamPubkey retrieves the public key from the upstream signer
 func (s *Signer) getUpstreamPubkey(ctx context.Context, targetPubkey, privateKey, bunkerURI string) (string, error) {
 	// Parse the bunker URI to get the upstream pubkey
@@ -1416,19 +1316,11 @@ func (s *Signer) getUpstreamPubkey(ctx context.Context, targetPubkey, privateKey
 		return "", fmt.Errorf("failed to parse bunker URI: %w", err)
 	}
 
-	// If upstream is local (regular key), return the pubkey directly
-	if _, isLocal := s.keys[uri.SignerPubkey]; isLocal {
-		slog.Debug("internal proxy: returning local upstream pubkey", "upstream", uri.SignerPubkey[:16]+"...")
-		return uri.SignerPubkey, nil
+	if err := s.RequireRemoteUpstream(ctx, uri.SignerPubkey); err != nil {
+		return "", err
 	}
 
-	// If upstream is a FROST key, return the pubkey directly
-	if _, isFrost := s.frostKeys[uri.SignerPubkey]; isFrost {
-		slog.Debug("internal proxy: returning FROST upstream pubkey", "upstream", uri.SignerPubkey[:16]+"...")
-		return uri.SignerPubkey, nil
-	}
-
-	// Otherwise connect to the upstream signer
+	// Connect to the upstream signer
 	conn, err := s.proxyClient.GetConnection(ctx, bunkerURI, privateKey, targetPubkey)
 	if err != nil {
 		return "", fmt.Errorf("failed to connect to upstream: %w", err)

@@ -49,7 +49,7 @@ const testUserID = "test-user-123"
 
 // testAuthToken generates a valid auth token for testing
 func testAuthToken(t *testing.T, h *Handler) string {
-	token, _, err := auth.GenerateJWT(h.authConfig, testUserID, "testuser")
+	token, _, err := sessionJWT(h, testUserID, "testuser")
 	if err != nil {
 		t.Fatalf("failed to generate test auth token: %v", err)
 	}
@@ -706,223 +706,7 @@ func TestHandleDeletePermission(t *testing.T) {
 
 // Policy management tests
 
-func TestHandleListPolicies_Empty(t *testing.T) {
-	h, _ := testHandler(t)
-
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/policies", nil)
-	rr := httptest.NewRecorder()
-
-	h.handlePolicies(rr, req)
-
-	if rr.Code != http.StatusOK {
-		t.Errorf("handleListPolicies() status = %d, want %d", rr.Code, http.StatusOK)
-	}
-
-	var policies []PolicyResponse
-	if err := json.NewDecoder(rr.Body).Decode(&policies); err != nil {
-		t.Fatalf("failed to decode response: %v", err)
-	}
-
-	if len(policies) != 0 {
-		t.Errorf("expected empty list, got %d policies", len(policies))
-	}
-}
-
-func TestHandleCreatePolicy(t *testing.T) {
-	h, _ := testHandler(t)
-
-	body := `{
-		"name": "basic-access",
-		"description": "Basic signing access",
-		"rules": [
-			{"method": "sign_event", "allowed_kinds": [1, 4]},
-			{"method": "ping"}
-		]
-	}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/policies", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-
-	h.handlePolicies(rr, req)
-
-	if rr.Code != http.StatusCreated {
-		t.Errorf("handleCreatePolicy() status = %d, want %d; body: %s", rr.Code, http.StatusCreated, rr.Body.String())
-	}
-
-	var policy PolicyResponse
-	if err := json.NewDecoder(rr.Body).Decode(&policy); err != nil {
-		t.Fatalf("failed to decode response: %v", err)
-	}
-
-	if policy.Name != "basic-access" {
-		t.Errorf("policy.Name = %q, want %q", policy.Name, "basic-access")
-	}
-	if len(policy.Rules) != 2 {
-		t.Errorf("expected 2 rules, got %d", len(policy.Rules))
-	}
-}
-
-func TestHandleCreatePolicy_MissingName(t *testing.T) {
-	h, _ := testHandler(t)
-
-	body := `{"rules": [{"method": "ping"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/policies", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-
-	h.handlePolicies(rr, req)
-
-	if rr.Code != http.StatusBadRequest {
-		t.Errorf("handleCreatePolicy() status = %d, want %d", rr.Code, http.StatusBadRequest)
-	}
-}
-
-func TestHandleCreatePolicy_NoRules(t *testing.T) {
-	h, _ := testHandler(t)
-
-	body := `{"name": "empty-policy", "rules": []}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/policies", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-
-	h.handlePolicies(rr, req)
-
-	if rr.Code != http.StatusBadRequest {
-		t.Errorf("handleCreatePolicy() status = %d, want %d", rr.Code, http.StatusBadRequest)
-	}
-}
-
-func TestHandleGetPolicy(t *testing.T) {
-	h, store := testHandler(t)
-	ctx := context.Background()
-
-	policy := &storage.Policy{
-		ID:          "policy123",
-		Name:        "test-policy",
-		Description: "Test policy",
-		Rules: []*storage.PolicyRule{
-			{ID: "rule1", PolicyID: "policy123", Method: "sign_event"},
-		},
-		CreatedAt: time.Now(),
-	}
-	store.CreatePolicy(ctx, policy)
-
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/policies/policy123", nil)
-	rr := httptest.NewRecorder()
-
-	h.handleGetPolicy(rr, req, "policy123")
-
-	if rr.Code != http.StatusOK {
-		t.Errorf("handleGetPolicy() status = %d, want %d", rr.Code, http.StatusOK)
-	}
-}
-
-func TestHandleDeletePolicy(t *testing.T) {
-	h, store := testHandler(t)
-	ctx := context.Background()
-
-	policy := &storage.Policy{
-		ID:   "todelete",
-		Name: "delete-me",
-		Rules: []*storage.PolicyRule{
-			{ID: "rule1", PolicyID: "todelete", Method: "ping"},
-		},
-		CreatedAt: time.Now(),
-	}
-	store.CreatePolicy(ctx, policy)
-
-	req := httptest.NewRequest(http.MethodDelete, "/api/v1/policies/todelete", nil)
-	rr := httptest.NewRecorder()
-
-	h.handleDeletePolicy(rr, req, "todelete")
-
-	if rr.Code != http.StatusNoContent {
-		t.Errorf("handleDeletePolicy() status = %d, want %d", rr.Code, http.StatusNoContent)
-	}
-}
-
 // Token management tests
-
-func TestHandleListTokens(t *testing.T) {
-	h, _ := testHandler(t)
-
-	// Without key_id parameter
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/tokens", nil)
-	rr := httptest.NewRecorder()
-
-	h.handleTokens(rr, req)
-
-	if rr.Code != http.StatusBadRequest {
-		t.Errorf("handleListTokens() without key_id status = %d, want %d", rr.Code, http.StatusBadRequest)
-	}
-}
-
-func TestHandleListTokens_WithKeyID(t *testing.T) {
-	h, _ := testHandler(t)
-
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/tokens?key_id=testkey", nil)
-	rr := httptest.NewRecorder()
-
-	h.handleTokens(rr, req)
-
-	if rr.Code != http.StatusOK {
-		t.Errorf("handleListTokens() status = %d, want %d", rr.Code, http.StatusOK)
-	}
-}
-
-func TestHandleCreateToken(t *testing.T) {
-	h, store := testHandler(t)
-	ctx := context.Background()
-
-	// Create prerequisites
-	key := &storage.Key{
-		ID:        "tokenkey12345678",
-		Name:      "token-key",
-		Pubkey:    "9999999999999999999999999999999999999999999999999999999999999999",
-		CreatedAt: time.Now(),
-	}
-	store.CreateKey(ctx, key)
-
-	policy := &storage.Policy{
-		ID:   "tokenpolicy123",
-		Name: "token-policy",
-		Rules: []*storage.PolicyRule{
-			{ID: "rule1", PolicyID: "tokenpolicy123", Method: "sign_event"},
-		},
-		CreatedAt: time.Now(),
-	}
-	store.CreatePolicy(ctx, policy)
-
-	body := `{
-		"policy_id": "tokenpolicy123",
-		"key_id": "tokenkey12345678",
-		"client_name": "Test Client"
-	}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/tokens", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-
-	h.handleTokens(rr, req)
-
-	if rr.Code != http.StatusCreated {
-		t.Errorf("handleCreateToken() status = %d, want %d; body: %s", rr.Code, http.StatusCreated, rr.Body.String())
-	}
-}
-
-func TestHandleCreateToken_MissingPolicy(t *testing.T) {
-	h, _ := testHandler(t)
-
-	body := `{"key_id": "somekey"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/tokens", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-
-	h.handleTokens(rr, req)
-
-	if rr.Code != http.StatusBadRequest {
-		t.Errorf("handleCreateToken() status = %d, want %d", rr.Code, http.StatusBadRequest)
-	}
-}
 
 // Pending request tests
 
@@ -1171,7 +955,7 @@ func TestHandleUserMe(t *testing.T) {
 	store.CreateUser(ctx, user)
 
 	// Generate token
-	token, _, _ := auth.GenerateJWT(h.authConfig, user.ID, user.Username)
+	token, _, _ := sessionJWT(h, user.ID, user.Username)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/users/me", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -1209,7 +993,7 @@ func changePwUser(t *testing.T, h *Handler, store *storage.MemoryStorage) (*stor
 		CreatedAt:    time.Now(),
 	}
 	store.CreateUser(ctx, user)
-	token, _, _ := auth.GenerateJWT(h.authConfig, user.ID, user.Username)
+	token, _, _ := sessionJWT(h, user.ID, user.Username)
 	return user, token
 }
 
@@ -1331,7 +1115,7 @@ func TestHandleUserMe_UsesSigningKeyAndOmitsLinkedPubkey(t *testing.T) {
 		CreatedAt: time.Now(),
 	})
 
-	token, _, _ := auth.GenerateJWT(h.authConfig, user.ID, user.Username)
+	token, _, _ := sessionJWT(h, user.ID, user.Username)
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/users/me", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rr := httptest.NewRecorder()
@@ -1370,7 +1154,7 @@ func TestHandleUserLogout(t *testing.T) {
 	store.CreateUser(ctx, user)
 
 	// Generate token
-	token, _, _ := auth.GenerateJWT(h.authConfig, user.ID, user.Username)
+	token, _, _ := sessionJWT(h, user.ID, user.Username)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/users/logout", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -1406,7 +1190,7 @@ func TestHandleUserSessions(t *testing.T) {
 	}
 	store.CreateUserSession(ctx, session)
 
-	token, _, _ := auth.GenerateJWT(h.authConfig, user.ID, user.Username)
+	token, _, _ := sessionJWT(h, user.ID, user.Username)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/users/sessions", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -1662,7 +1446,7 @@ func TestValidateAuthHeader(t *testing.T) {
 	}
 
 	// Valid token
-	token, _, _ := auth.GenerateJWT(h.authConfig, "user123", "testuser")
+	token, _, _ := sessionJWT(h, "user123", "testuser")
 	req = httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	claims, err := h.validateAuthHeader(req)
@@ -1857,7 +1641,7 @@ func TestHandleMFASetup(t *testing.T) {
 	}
 	store.CreateUser(ctx, user)
 
-	token, _, _ := auth.GenerateJWT(h.authConfig, user.ID, user.Username)
+	token, _, _ := sessionJWT(h, user.ID, user.Username)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/users/mfa/setup", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -1900,7 +1684,7 @@ func TestHandleMFASetup_AlreadyEnabled(t *testing.T) {
 	}
 	store.CreateUser(ctx, user)
 
-	token, _, _ := auth.GenerateJWT(h.authConfig, user.ID, user.Username)
+	token, _, _ := sessionJWT(h, user.ID, user.Username)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/users/mfa/setup", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
@@ -1926,7 +1710,7 @@ func TestHandleMFAVerify_NotSetup(t *testing.T) {
 	}
 	store.CreateUser(ctx, user)
 
-	token, _, _ := auth.GenerateJWT(h.authConfig, user.ID, user.Username)
+	token, _, _ := sessionJWT(h, user.ID, user.Username)
 
 	body := `{"code": "123456"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/users/mfa/verify", bytes.NewReader([]byte(body)))
@@ -1955,7 +1739,7 @@ func TestHandleMFADisable_NotEnabled(t *testing.T) {
 	}
 	store.CreateUser(ctx, user)
 
-	token, _, _ := auth.GenerateJWT(h.authConfig, user.ID, user.Username)
+	token, _, _ := sessionJWT(h, user.ID, user.Username)
 
 	body := `{"code": "123456"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/users/mfa/disable", bytes.NewReader([]byte(body)))
@@ -2006,7 +1790,7 @@ func TestHandleListKeys_OwnerIsolation(t *testing.T) {
 	})
 
 	// User1 should only see their 2 keys
-	token1, _, _ := auth.GenerateJWT(h.authConfig, user1ID, "user1")
+	token1, _, _ := sessionJWT(h, user1ID, "user1")
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/keys", nil)
 	req.Header.Set("Authorization", "Bearer "+token1)
 	rr := httptest.NewRecorder()
@@ -2027,7 +1811,7 @@ func TestHandleListKeys_OwnerIsolation(t *testing.T) {
 	}
 
 	// User2 should only see their 1 key
-	token2, _, _ := auth.GenerateJWT(h.authConfig, user2ID, "user2")
+	token2, _, _ := sessionJWT(h, user2ID, "user2")
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/keys", nil)
 	req.Header.Set("Authorization", "Bearer "+token2)
 	rr = httptest.NewRecorder()
@@ -2057,7 +1841,7 @@ func TestHandleGetKey_OwnershipRequired(t *testing.T) {
 	})
 
 	// Different user tries to access
-	token, _, _ := auth.GenerateJWT(h.authConfig, "different-user-id", "different")
+	token, _, _ := sessionJWT(h, "different-user-id", "different")
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/keys/owned-key-123", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rr := httptest.NewRecorder()
@@ -2084,7 +1868,7 @@ func TestHandleDeleteKey_OwnershipRequired(t *testing.T) {
 	})
 
 	// Different user tries to delete
-	token, _, _ := auth.GenerateJWT(h.authConfig, "attacker-user-id", "attacker")
+	token, _, _ := sessionJWT(h, "attacker-user-id", "attacker")
 	req := httptest.NewRequest(http.MethodDelete, "/api/v1/keys/delete-owned-key", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rr := httptest.NewRecorder()
@@ -2117,7 +1901,7 @@ func TestHandleSetPermission_OwnershipRequired(t *testing.T) {
 	})
 
 	// Different user tries to set permission
-	token, _, _ := auth.GenerateJWT(h.authConfig, "attacker-user-id", "attacker")
+	token, _, _ := sessionJWT(h, "attacker-user-id", "attacker")
 	body := `{
 		"user_pubkey": "7777777777777777777777777777777777777777777777777777777777777777",
 		"methods": ["sign_event"]
@@ -2141,7 +1925,7 @@ func TestHandleCreateKey_SetsOwner(t *testing.T) {
 
 	// Create key as authenticated user
 	userID := "key-creator-user"
-	token, _, _ := auth.GenerateJWT(h.authConfig, userID, "keycreator")
+	token, _, _ := sessionJWT(h, userID, "keycreator")
 
 	body := `{"name": "my-new-key"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/keys", strings.NewReader(body))
@@ -2174,7 +1958,7 @@ func TestHandleCreateKey_SetsOwner(t *testing.T) {
 // single_grant is taken at creation and reported back; it defaults to false.
 func TestHandleCreateKey_SingleGrant(t *testing.T) {
 	h, store := testHandler(t)
-	token, _, _ := auth.GenerateJWT(h.authConfig, "fleet-user", "fleet")
+	token, _, _ := sessionJWT(h, "fleet-user", "fleet")
 	for _, tc := range []struct {
 		body string
 		want bool
@@ -2313,7 +2097,7 @@ func TestHandleUserLogout_DeletesSessions(t *testing.T) {
 	store.CreateUserSession(ctx, session)
 
 	// Generate token and logout
-	token, _, _ := auth.GenerateJWT(h.authConfig, user.ID, user.Username)
+	token, _, _ := sessionJWT(h, user.ID, user.Username)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/users/logout", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	rr := httptest.NewRecorder()
@@ -2339,7 +2123,7 @@ func TestHandleCreateKey_TracksEncryptionMethod(t *testing.T) {
 
 	// Create key without Vault (should use local encryption or none)
 	userID := "enc-method-user"
-	token, _, _ := auth.GenerateJWT(h.authConfig, userID, "encuser")
+	token, _, _ := sessionJWT(h, userID, "encuser")
 
 	body := `{"name": "enc-method-key"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/keys", strings.NewReader(body))
@@ -2383,7 +2167,7 @@ func TestHandleBunkerConnect_OwnershipRequired(t *testing.T) {
 	})
 
 	// Different user tries to get bunker URI
-	token, _, _ := auth.GenerateJWT(h.authConfig, "attacker-user-id", "attacker")
+	token, _, _ := sessionJWT(h, "attacker-user-id", "attacker")
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/bunker/bunker-owned-key", nil)
 	req.URL.Path = "/api/v1/bunker/bunker-owned-key"
 	req.Header.Set("Authorization", "Bearer "+token)

@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nbd-wtf/go-nostr"
@@ -46,17 +48,17 @@ type pendingResponse struct {
 
 // UpstreamConnection represents a connection to an upstream signer
 type UpstreamConnection struct {
-	URI            *bunker.URI
-	LocalPrivkey   string       // Our ephemeral private key for this connection
-	LocalPubkey    string       // Our ephemeral public key
-	relay          *nostr.Relay
-	pendingMu      sync.RWMutex
-	pending        map[string]*pendingResponse // requestID -> pending response
-	ctx            context.Context
-	cancel         context.CancelFunc
-	connected      bool
-	useNIP44       bool                 // Whether upstream supports NIP-44
-	onDisconnect   func(pubkey string)  // Callback when connection is lost
+	URI          *bunker.URI
+	LocalPrivkey string // Our ephemeral private key for this connection
+	LocalPubkey  string // Our ephemeral public key
+	relay        *nostr.Relay
+	pendingMu    sync.RWMutex
+	pending      map[string]*pendingResponse // requestID -> pending response
+	ctx          context.Context
+	cancel       context.CancelFunc
+	connected    atomic.Bool
+	useNIP44     atomic.Bool // Whether upstream supports NIP-44
+	onDisconnect func()      // Callback when connection is lost
 }
 
 // connectionParams stores parameters needed to reconnect
@@ -66,11 +68,23 @@ type connectionParams struct {
 	localPubkey  string
 }
 
+// connKey identifies a connection. The upstream grants access to the local key
+// that asks, so a connection belongs to one proxy key and is never reused for
+// another, even when both name the same upstream.
+type connKey struct {
+	local    string // the proxy key's own pubkey
+	upstream string
+}
+
+func newConnKey(localPubkey, upstreamPubkey string) connKey {
+	return connKey{local: strings.ToLower(localPubkey), upstream: strings.ToLower(upstreamPubkey)}
+}
+
 // Client manages connections to upstream signers
 type Client struct {
 	config      *config.Config
-	connections map[string]*UpstreamConnection // upstream pubkey -> connection
-	connParams  map[string]*connectionParams   // upstream pubkey -> params for reconnection
+	connections map[connKey]*UpstreamConnection
+	connParams  map[connKey]*connectionParams // for reconnection
 	connMu      sync.RWMutex
 
 	// Reconnection management
@@ -84,8 +98,8 @@ func NewClient(cfg *config.Config) *Client {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Client{
 		config:      cfg,
-		connections: make(map[string]*UpstreamConnection),
-		connParams:  make(map[string]*connectionParams),
+		connections: make(map[connKey]*UpstreamConnection),
+		connParams:  make(map[connKey]*connectionParams),
 		ctx:         ctx,
 		cancel:      cancel,
 	}
@@ -100,11 +114,12 @@ func (c *Client) Connect(ctx context.Context, bunkerURI string, localPrivkey, lo
 		return nil, fmt.Errorf("failed to parse bunker URI: %w", err)
 	}
 
-	// Check if we already have a connection
+	// Check if this proxy key already has a connection
+	key := newConnKey(localPubkey, uri.SignerPubkey)
 	c.connMu.RLock()
-	existing, exists := c.connections[uri.SignerPubkey]
+	existing, exists := c.connections[key]
 	c.connMu.RUnlock()
-	if exists && existing.connected {
+	if exists && existing.connected.Load() {
 		return existing, nil
 	}
 
@@ -122,8 +137,8 @@ func (c *Client) Connect(ctx context.Context, bunkerURI string, localPrivkey, lo
 		pending:      make(map[string]*pendingResponse),
 		ctx:          connCtx,
 		cancel:       cancel,
-		useNIP44:     true, // Try NIP-44 first (modern standard)
 	}
+	conn.useNIP44.Store(true) // Try NIP-44 first (modern standard)
 
 	// Connect to the first available relay
 	var lastErr error
@@ -159,21 +174,23 @@ func (c *Client) Connect(ctx context.Context, bunkerURI string, localPrivkey, lo
 		return nil, connCtx.Err()
 	}
 
-	conn.connected = true
+	conn.connected.Store(true)
 
 	// Set cleanup callback for when connection is lost
 	// Note: we only delete from connections map, not connParams (needed for reconnect)
-	conn.onDisconnect = func(pubkey string) {
+	conn.onDisconnect = func() {
 		c.connMu.Lock()
-		delete(c.connections, pubkey)
+		if c.connections[key] == conn {
+			delete(c.connections, key)
+		}
 		c.connMu.Unlock()
-		slog.Info("upstream connection lost, will reconnect", "upstream", pubkey[:16]+"...")
+		slog.Info("upstream connection lost, will reconnect", "upstream", uri.SignerPubkey[:16]+"...")
 	}
 
 	// Store connection and params for reconnection
 	c.connMu.Lock()
-	c.connections[uri.SignerPubkey] = conn
-	c.connParams[uri.SignerPubkey] = &connectionParams{
+	c.connections[key] = conn
+	c.connParams[key] = &connectionParams{
 		bunkerURI:    bunkerURI,
 		localPrivkey: localPrivkey,
 		localPubkey:  localPubkey,
@@ -206,32 +223,21 @@ func (c *Client) Connect(ctx context.Context, bunkerURI string, localPrivkey, lo
 // GetConnection returns an existing connection or creates a new one.
 // The local keypair should be persistent (from the proxy key) to maintain permissions.
 func (c *Client) GetConnection(ctx context.Context, bunkerURI string, localPrivkey, localPubkey string) (*UpstreamConnection, error) {
-	// Parse to get the pubkey
+	// Parse to get the upstream pubkey
 	uri, err := bunker.Parse(bunkerURI)
 	if err != nil {
 		return nil, err
 	}
 
 	c.connMu.RLock()
-	conn, exists := c.connections[uri.SignerPubkey]
+	conn, exists := c.connections[newConnKey(localPubkey, uri.SignerPubkey)]
 	c.connMu.RUnlock()
 
-	if exists && conn.connected {
+	if exists && conn.connected.Load() {
 		return conn, nil
 	}
 
 	return c.Connect(ctx, bunkerURI, localPrivkey, localPubkey)
-}
-
-// Disconnect closes a connection to an upstream signer
-func (c *Client) Disconnect(upstreamPubkey string) {
-	c.connMu.Lock()
-	conn, exists := c.connections[upstreamPubkey]
-	if exists {
-		conn.Close()
-		delete(c.connections, upstreamPubkey)
-	}
-	c.connMu.Unlock()
 }
 
 // Close closes all upstream connections and stops the reconnection loop
@@ -247,8 +253,8 @@ func (c *Client) Close() {
 	for _, conn := range c.connections {
 		conn.Close()
 	}
-	c.connections = make(map[string]*UpstreamConnection)
-	c.connParams = make(map[string]*connectionParams)
+	c.connections = make(map[connKey]*UpstreamConnection)
+	c.connParams = make(map[connKey]*connectionParams)
 }
 
 // reconnectLoop periodically checks for disconnected upstream signers and reconnects
@@ -271,9 +277,9 @@ func (c *Client) reconnectIfNeeded() {
 	c.connMu.RLock()
 	// Find params for connections that are missing or disconnected
 	var toReconnect []*connectionParams
-	for pubkey, params := range c.connParams {
-		conn, exists := c.connections[pubkey]
-		if !exists || !conn.connected {
+	for key, params := range c.connParams {
+		conn, exists := c.connections[key]
+		if !exists || !conn.connected.Load() {
 			toReconnect = append(toReconnect, params)
 		}
 	}
@@ -330,14 +336,14 @@ func (conn *UpstreamConnection) subscribeToResponses(ready chan<- struct{}) {
 		"upstream", conn.URI.SignerPubkey[:16]+"...",
 		"relay", conn.relay.URL,
 	)
-	conn.connected = false
+	conn.connected.Store(false)
 
 	// Fail all pending requests immediately instead of letting them timeout
 	conn.failPendingRequests("upstream connection lost")
 
 	// Notify parent Client to clean up connection from map
 	if conn.onDisconnect != nil {
-		conn.onDisconnect(conn.URI.SignerPubkey)
+		conn.onDisconnect()
 	}
 }
 
@@ -363,7 +369,7 @@ func (conn *UpstreamConnection) handleResponse(event *nostr.Event) {
 	var err error
 
 	// Try NIP-44 first
-	if conn.useNIP44 {
+	if conn.useNIP44.Load() {
 		conversationKey, kerr := nip44.GenerateConversationKey(conn.URI.SignerPubkey, conn.LocalPrivkey)
 		if kerr == nil {
 			decrypted, err = nip44.Decrypt(event.Content, conversationKey)
@@ -383,7 +389,7 @@ func (conn *UpstreamConnection) handleResponse(event *nostr.Event) {
 			return
 		}
 		// Mark that upstream uses NIP-04
-		conn.useNIP44 = false
+		conn.useNIP44.Store(false)
 	}
 
 	var response NIP46Response
@@ -434,7 +440,7 @@ func (conn *UpstreamConnection) SendRequest(ctx context.Context, method string, 
 
 	// Encrypt the request
 	var encrypted string
-	if conn.useNIP44 {
+	if conn.useNIP44.Load() {
 		conversationKey, err := nip44.GenerateConversationKey(conn.URI.SignerPubkey, conn.LocalPrivkey)
 		if err != nil {
 			return nil, fmt.Errorf("failed to generate conversation key: %w", err)
@@ -545,7 +551,7 @@ func (conn *UpstreamConnection) GetPublicKey(ctx context.Context) (string, error
 
 // Close closes the connection to the upstream signer
 func (conn *UpstreamConnection) Close() {
-	conn.connected = false
+	conn.connected.Store(false)
 	conn.failPendingRequests("connection closed")
 	if conn.cancel != nil {
 		conn.cancel()

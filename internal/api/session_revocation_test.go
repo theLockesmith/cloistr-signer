@@ -99,7 +99,7 @@ func TestValidateAuthHeader_AllowsTokenWithoutSessionID(t *testing.T) {
 	store := storage.NewMemoryStorage()
 	h := newSessionTestHandler(store)
 
-	token, _, err := auth.GenerateJWT(h.authConfig, "admin-1", "admin:abcd1234")
+	token, _, err := sessionJWT(h, "admin-1", "admin:abcd1234")
 	if err != nil {
 		t.Fatalf("GenerateJWT: %v", err)
 	}

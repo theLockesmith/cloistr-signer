@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/auth"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -71,7 +70,7 @@ func pendingRequestFixture(t *testing.T) (h *Handler, ownedReqID, strangerReqID 
 // proves the ownership check bit rather than the token merely being invalid.
 func otherUserAuthHeader(t *testing.T, h *Handler, req *http.Request) {
 	t.Helper()
-	token, _, err := auth.GenerateJWT(h.authConfig, "some-other-user-456", "otheruser")
+	token, _, err := sessionJWT(h, "some-other-user-456", "otheruser")
 	if err != nil {
 		t.Fatalf("GenerateJWT: %v", err)
 	}

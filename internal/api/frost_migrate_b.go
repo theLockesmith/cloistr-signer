@@ -26,14 +26,12 @@
 //     to browser. Server stashes p_signer in session.
 //   Round 2: browser (with pasted nsec p) computes p_user = p - p_signer.
 //     Sends R_user = p_user·G (proof) plus keeps p_user locally.
-//     Server verifies R_user + R_signer == p·G (the existing pubkey the
-//     browser is claiming to hold) — this proves the browser knew p
-//     without ever transmitting it.
+//     Server verifies R_user + R_signer == p·G (the shares fit the pubkey)
+//     and a signature by p over the session (the browser holds p).
 //   Round 3 (finalize): browser confirms it stored p_user, server
 //     Vault-encrypts p_signer, creates the FrostUserShare + Key rows.
 //
-// The nsec never leaves the browser. The only thing over the wire is
-// R_user (a public curve point).
+// The nsec never leaves the browser.
 //
 // The user must not already own a key with this pubkey in the signer —
 // this is for keys living in third-party clients.
@@ -50,6 +48,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nbd-wtf/go-nostr"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/frost"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
@@ -103,6 +103,9 @@ type FrostMigrateBFinalizeRequest struct {
 	PSignerHex string `json:"p_signer_hex"` // 32-byte scalar hex
 	// R_user = p_user·G, the browser's verification-share commitment.
 	RUserHex string `json:"r_user_hex"` // 33-byte SEC1 hex
+	// Proof is an event signed with the key being imported, over this session:
+	// see verifyImportProof.
+	Proof *nostr.Event `json:"proof"`
 	// Optional relays for the new Key row.
 	Relays []string `json:"relays,omitempty"`
 }
@@ -114,6 +117,32 @@ type FrostMigrateBFinalizeResponse struct {
 	Pubkey                    string `json:"pubkey"`
 	SignerVerificationShareHex string `json:"signer_verification_share_hex"` // r_signer_hex (p_signer·G)
 	UserVerificationShareHex  string `json:"user_verification_share_hex"`   // r_user_hex (p_user·G)
+}
+
+// importProofAction ties a proof event to this one use.
+const importProofAction = "frost-migrate-b"
+
+// verifyImportProof reports whether ev is a signature by pubkey over this import
+// session: kind 27235 with tags ["challenge", sessionID] and ["action",
+// "frost-migrate-b"]. The session ID is random, single-use and short-lived, so an
+// event signed for anything else, or for another session, does not pass.
+func verifyImportProof(ev *nostr.Event, pubkey, sessionID string) bool {
+	if ev == nil || ev.Kind != nostr.KindHTTPAuth || ev.PubKey != pubkey {
+		return false
+	}
+	has := func(name, value string) bool {
+		for _, t := range ev.Tags {
+			if len(t) >= 2 && t[0] == name && t[1] == value {
+				return true
+			}
+		}
+		return false
+	}
+	if !has("challenge", sessionID) || !has("action", importProofAction) {
+		return false
+	}
+	ok, err := ev.CheckSignature()
+	return err == nil && ok
 }
 
 // handleFrostMigrateBInit generates p_signer, returns R_signer.
@@ -218,6 +247,11 @@ func (h *Handler) handleFrostMigrateBFinalize(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	if !verifyImportProof(req.Proof, session.targetPubkeyHex, req.SessionID) {
+		h.errorResponse(w, http.StatusForbidden, "a signature by the key being imported is required; reload the page and try again")
+		return
+	}
+
 	group := frost.DefaultCiphersuite.Group()
 
 	// Decode browser-computed p_signer scalar.
@@ -248,17 +282,16 @@ func (h *Handler) handleFrostMigrateBFinalize(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	// Verification: p_signer·G + R_user == pubkey·G. If yes, the browser
-	// proved (p_signer + p_user) = p WITHOUT ever transmitting p or p_user.
-	// Neither the signer nor any wire intermediary saw the nsec.
+	// Consistency only: p_signer·G + R_user == pubkey·G means the two shares fit
+	// the pubkey. Possession of the key is what verifyImportProof checked.
 	sum := rSigner.Copy().Add(rUser)
 	if !sum.Equal(pubkeyPoint) {
 		h.errorResponse(w, http.StatusBadRequest,
-			"proof does not verify — the p_signer + r_user combination does not derive to the claimed pubkey")
+			"shares do not match — the p_signer + r_user combination does not derive to the claimed pubkey")
 		return
 	}
 
-	// Proof accepted. Persist state.
+	// Persist state.
 	enc := h.getUserVaultEncryptor(r.Context(), claims)
 	if enc == nil {
 		h.errorResponse(w, http.StatusFailedDependency, "vault unavailable; migration requires Vault transit encryption")

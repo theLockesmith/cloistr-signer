@@ -122,13 +122,21 @@ func TestSessionProbe_NoSideEffects(t *testing.T) {
 }
 
 // A signed-in account with no signing key reports its derived platform pubkey.
-func TestSessionProbe_NoKeyFallsBackToAccountPubkey(t *testing.T) {
+func TestSessionProbe_NoKeyReportsDerivedPubkey(t *testing.T) {
 	_, store, mux, tok := probeFixture(t)
 	if err := store.DeleteKey(context.Background(), "k-probe"); err != nil {
 		t.Fatal(err)
 	}
 	_, body, _ := probe(t, mux, http.MethodGet, func(r *http.Request) { r.Header.Set("Authorization", "Bearer "+tok) })
-	if body["authenticated"] != true || body["pubkey"] != "ee00000000000000000000000000000000000000000000000000000000000005" {
-		t.Fatalf("no-key account: %v, want its account pubkey", body)
+	users, err := store.ListUsers(context.Background())
+	if err != nil || len(users) != 1 {
+		t.Fatalf("fixture users: %v, %v", users, err)
+	}
+	derived, err := store.DeriveUserPubkey(context.Background(), users[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body["authenticated"] != true || body["pubkey"] != derived {
+		t.Fatalf("no-key account: %v, want %s", body, derived)
 	}
 }

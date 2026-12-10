@@ -67,7 +67,7 @@ func TestAdminRoutes_UsernamePrefixIsNotAdmin(t *testing.T) {
 		{"no-such-user", "admin:ghost"},      // no stored user at all
 		{"victim-user", "admin:" + "victim"}, // real user, forged name in token
 	} {
-		tok, _, err := auth.GenerateJWT(h.authConfig, who.id, who.name)
+		tok, _, err := sessionJWT(h, who.id, who.name)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -87,8 +87,8 @@ func TestAdminRoutes_UsernamePrefixIsNotAdmin(t *testing.T) {
 
 func TestAdminRoutes_RealAdminsStillWork(t *testing.T) {
 	h, _ := adminFixture(t)
-	cfgTok, _, _ := auth.GenerateJWT(h.authConfig, configAdminPubkey, "admin:"+configAdminPubkey[:8])
-	roleTok, _, _ := auth.GenerateJWT(h.authConfig, "stored-admin", "boss")
+	cfgTok, _, _ := sessionJWT(h, configAdminPubkey, "admin:"+configAdminPubkey[:8])
+	roleTok, _, _ := sessionJWT(h, "stored-admin", "boss")
 	for name, tok := range map[string]string{"config admin pubkey": cfgTok, "stored admin role": roleTok} {
 		for _, path := range []string{"/api/v1/admin/users", "/api/v1/admin/services"} {
 			if code := adminRoute(t, h, http.MethodGet, path, tok); code != http.StatusOK {
