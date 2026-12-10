@@ -11,6 +11,6 @@ if (!root) {
 
 createRoot(root).render(
   <StrictMode>
-    {false && <App />}
+    <App />
   </StrictMode>
 );
