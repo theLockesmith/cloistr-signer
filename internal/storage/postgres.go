@@ -2190,7 +2190,7 @@ func (ps *PostgresStorage) ListServices(ctx context.Context) ([]*Service, error)
 // getPlatformIdentitySeed returns the seed used for deriving user identity keys.
 // Creates the seed on first access (stored in signer_settings).
 func (ps *PostgresStorage) getPlatformIdentitySeed(ctx context.Context) (string, error) {
-	const seedKey = "platform_identity_seed"
+	const seedKey = platformIdentitySeedKey
 
 	// Try to get existing seed
 	var seed string
@@ -2232,6 +2232,14 @@ func (ps *PostgresStorage) DeriveUserPubkey(ctx context.Context, userID string) 
 		return "", err
 	}
 
+	return platformPubkey(seed, userID)
+}
+
+// platformIdentitySeedKey is the signer_settings row that holds the seed.
+const platformIdentitySeedKey = "platform_identity_seed"
+
+// platformPubkey is the pubkey the signer derives for an account.
+func platformPubkey(seed, userID string) (string, error) {
 	privateKey, err := crypto.DeriveNostrKey(seed, userID, "cloistr-platform-identity")
 	if err != nil {
 		return "", fmt.Errorf("key derivation failed: %w", err)

@@ -80,6 +80,21 @@ func TestRequireRemoteUpstream(t *testing.T) {
 	if err := New(&config.Config{}, store, nil, nil, nil, nil, nil).RequireRemoteUpstream(ctx, remote); err != nil {
 		t.Errorf("remote upstream refused: %v", err)
 	}
+	// Rows whose pubkey nobody proved do not stop a proxy; a key generated here does.
+	for i, c := range []struct {
+		owner, createdBy string
+		refused          bool
+	}{{"someone", "import", false}, {"", "", false}, {"someone", "", true}} {
+		pk := strings.Repeat(string(rune('a'+i))+"7", 32)
+		if err := store.CreateFrostKey(ctx, &storage.FrostKey{ID: pk, Pubkey: pk, OwnerID: c.owner, CreatedBy: c.createdBy}); err != nil {
+			t.Fatal(err)
+		}
+		s := New(&config.Config{}, store, nil, nil, nil, nil, nil)
+		s.RegisterFrostKey(pk, pk)
+		if err := s.RequireRemoteUpstream(ctx, pk); (err != nil) != c.refused {
+			t.Errorf("threshold row owner=%q created_by=%q: %v, want refused %v", c.owner, c.createdBy, err, c.refused)
+		}
+	}
 	if err := New(&config.Config{}, brokenKeyLookup{store}, nil, nil, nil, nil, nil).RequireRemoteUpstream(ctx, remote); err == nil {
 		t.Error("allowed although storage could not answer")
 	}

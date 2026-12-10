@@ -5,11 +5,13 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"strings"
+	"time"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
@@ -17,13 +19,46 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/vault"
 )
 
+func printIdentityChecks() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	if cfg.Storage.Type != "postgres" || cfg.Storage.DSN == "" {
+		return errors.New("identity checks need Postgres storage")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	checks, err := storage.CheckStoredIdentities(ctx, cfg.Storage.DSN)
+	if err != nil {
+		return err
+	}
+	for _, c := range checks {
+		result := "no match"
+		if c.Match {
+			result = "match"
+		}
+		fmt.Println(c.AccountID, result)
+	}
+	return nil
+}
+
 func main() {
 	// Parse flags
 	dryRun := flag.Bool("dry-run", false, "Show what would be migrated without making changes")
 	userID := flag.String("user", "", "Migrate only a specific user ID (empty = all users)")
 	verbose := flag.Bool("verbose", false, "Enable verbose logging")
 	rotate := flag.Bool("rotate", false, "Rotate Vault transit keys and rewrap existing ciphertext to the new version (privacy-architecture §3.7). Does not require ENCRYPTION_KEY because no local decryption is needed.")
+	checkIdentities := flag.Bool("check-identities", false, "For each account with no signing key, print its ID and whether its stored pubkey is the one the signer derives. Read-only; needs only the Postgres settings. Prints no keys.")
 	flag.Parse()
+
+	if *checkIdentities {
+		if err := printIdentityChecks(); err != nil {
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	// Setup logging
 	logLevel := slog.LevelInfo

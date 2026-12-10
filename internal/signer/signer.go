@@ -1260,14 +1260,21 @@ func (s *Signer) RequireRemoteUpstream(ctx context.Context, pubkey string) error
 	if _, err := s.storage.GetKeyByPubkey(ctx, pubkey); !errors.Is(err, storage.ErrKeyNotFound) {
 		return errUpstreamOnThisSigner
 	}
-	if _, err := s.storage.GetFrostKeyByPubkey(ctx, pubkey); !errors.Is(err, storage.ErrFrostKeyNotFound) {
+	// A threshold key counts only if it was generated here for an account. The
+	// pubkey of an imported share (CreatedBy "import"), or of a key generated with
+	// remote parties (no owner), is whatever they said it was, and must not stop
+	// anyone's proxy. No NIP-46 request is served by a threshold key, so letting
+	// one through gives no access to it.
+	fk, err := s.storage.GetFrostKeyByPubkey(ctx, pubkey)
+	if err != nil && !errors.Is(err, storage.ErrFrostKeyNotFound) {
+		return errUpstreamOnThisSigner
+	}
+	if err == nil && fk.OwnerID != "" && fk.CreatedBy != "import" {
 		return errUpstreamOnThisSigner
 	}
 	s.keysLock.RLock()
 	defer s.keysLock.RUnlock()
-	_, loaded := s.keys[pubkey]
-	_, threshold := s.frostKeys[pubkey]
-	if loaded || threshold {
+	if _, loaded := s.keys[pubkey]; loaded {
 		return errUpstreamOnThisSigner
 	}
 	return nil
