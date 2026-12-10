@@ -201,7 +201,7 @@ https://signer.cloistr.xyz/.well-known/nostr.json?name=yourname
 ```
 
 Where `yourname` is your key's name. Key names are not unique: if keys of different
-accounts share a name, the lookup returns nobody.
+accounts share a name, the lookup returns nobody. The name `_` is reserved.
 
 ## Support
 

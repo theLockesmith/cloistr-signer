@@ -237,6 +237,10 @@ func TestHandler_processCommand_CreateKey(t *testing.T) {
 
 	ctx := context.Background()
 
+	if got := handler.processCommand(ctx, "create_key _"); !strings.Contains(got, "reserved") {
+		t.Errorf("create_key _ = %q, want a refusal", got)
+	}
+
 	response := handler.processCommand(ctx, "create_key MyNewKey")
 	if !strings.Contains(response, "Key Created") {
 		t.Error("create_key should confirm creation")

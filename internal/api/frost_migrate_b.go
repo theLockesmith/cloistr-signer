@@ -52,6 +52,7 @@ import (
 	"github.com/nbd-wtf/go-nostr"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/frost"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nip05"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -165,6 +166,10 @@ func (h *Handler) handleFrostMigrateBInit(w http.ResponseWriter, r *http.Request
 	pubkey := strings.ToLower(strings.TrimSpace(req.Pubkey))
 	if len(pubkey) != 64 || !isLowerHex(pubkey) {
 		h.errorResponse(w, http.StatusBadRequest, "pubkey must be a 64-char lowercase x-only hex Nostr pubkey")
+		return
+	}
+	if nip05.IsReserved(strings.TrimSpace(req.Name)) {
+		h.errorResponse(w, http.StatusBadRequest, nip05.ReservedNameError)
 		return
 	}
 	// Guard: caller can't migrate a pubkey we already have on file

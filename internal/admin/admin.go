@@ -12,6 +12,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-common/relayprefs"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nip05"
 	relay "git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nostr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
@@ -384,6 +385,9 @@ Permissions: %d clients authorized`,
 }
 
 func (h *Handler) cmdCreateKey(ctx context.Context, name string) string {
+	if nip05.IsReserved(name) {
+		return "Error creating key: " + nip05.ReservedNameError
+	}
 	if h.encryptor == nil {
 		slog.Error("admin create_key refused: no encryptor; a key is never stored unencrypted")
 		return "Error creating key: key encryption is not available"

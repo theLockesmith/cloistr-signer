@@ -24,6 +24,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/frost"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/logintime"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nip05"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/ratelimit"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/signer"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
@@ -735,6 +736,11 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if nip05.IsReserved(req.Name) {
+		h.errorResponse(w, http.StatusBadRequest, nip05.ReservedNameError)
+		return
+	}
+
 	// Handle proxy keys differently
 	if req.KeyType == storage.KeyTypeProxy || req.BunkerURI != "" {
 		h.handleCreateProxyKey(w, r, req)
@@ -1047,6 +1053,11 @@ func (h *Handler) handleUpdateKey(w http.ResponseWriter, r *http.Request, id str
 
 	// Apply updates
 	if req.Name != nil {
+		// A key that already has a reserved name can still be saved with it.
+		if *req.Name != key.Name && nip05.IsReserved(*req.Name) {
+			h.errorResponse(w, http.StatusBadRequest, nip05.ReservedNameError)
+			return
+		}
 		key.Name = *req.Name
 	}
 	if req.RequireApproval != nil {
@@ -4753,7 +4764,8 @@ func (h *Handler) handleNIP05(w http.ResponseWriter, r *http.Request) {
 	// - Skip keys with no user-set name. Falling back to the random key ID
 	//   used to enumerate every key here, even unnamed ones. A key is only
 	//   discoverable via NIP-05 if the owner named it.
-	if name == "" {
+	// The root name is never answered from a user's key either.
+	if name == "" || name == nip05.RootName {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		json.NewEncoder(w).Encode(response)
@@ -4777,9 +4789,7 @@ func (h *Handler) handleNIP05(w http.ResponseWriter, r *http.Request) {
 		if key.Name == "" {
 			continue
 		}
-		// Sanitize name for NIP-05 (lowercase, no spaces)
-		keyName := strings.ToLower(strings.ReplaceAll(key.Name, " ", "-"))
-		if name != keyName {
+		if name != nip05.LocalPart(key.Name) {
 			continue
 		}
 
