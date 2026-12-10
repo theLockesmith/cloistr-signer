@@ -4766,6 +4766,10 @@ func (h *Handler) handleNIP05(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Key names are free text and not unique. When keys of different accounts
+	// share one, it identifies nobody: answering with either would let an account
+	// take over a name by copying it. Within one account the oldest key answers.
+	var match *storage.Key
 	for _, key := range keys {
 		if key.DisposableMode {
 			continue
@@ -4779,13 +4783,22 @@ func (h *Handler) handleNIP05(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		response.Names[keyName] = key.Pubkey
+		if match != nil && match.OwnerID != key.OwnerID {
+			match = nil
+			break
+		}
+		if match == nil || key.CreatedAt.Before(match.CreatedAt) {
+			match = key
+		}
+	}
+	if match != nil {
+		response.Names[name] = match.Pubkey
 		// Use key-specific relays if configured, otherwise fall back to global config
-		relays := key.Relays
+		relays := match.Relays
 		if len(relays) == 0 {
 			relays = h.config.Relays
 		}
-		response.Relays[key.Pubkey] = relays
+		response.Relays[match.Pubkey] = relays
 	}
 
 	w.Header().Set("Content-Type", "application/json")
