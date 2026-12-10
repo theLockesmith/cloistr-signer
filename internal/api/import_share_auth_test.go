@@ -32,19 +32,9 @@ import (
 func frostEnabledHandler(t *testing.T) (*Handler, *storage.MemoryStorage) {
 	t.Helper()
 	h, store := testHandler(t)
-	h.frostKeyGen = frost.NewKeyGenerator(nil)
+	h.frostKeyGen = frost.NewKeyGenerator(plainEncryptor{})
 	h.frostCoordinator = frost.NewCoordinator(store, nil)
 	return h, store
-}
-
-func validBundle() frost.ShareBundle {
-	return frost.ShareBundle{
-		ShareIndex:     1,
-		ShareData:      hex.EncodeToString(bytes.Repeat([]byte{0x01}, 32)),
-		GroupPublicKey: hex.EncodeToString(append([]byte{0x02}, bytes.Repeat([]byte{0x03}, 32)...)),
-		Threshold:      2,
-		TotalShares:    3,
-	}
 }
 
 func importRequest(t *testing.T, b frost.ShareBundle) *http.Request {
@@ -62,7 +52,7 @@ func TestHandleImportFrostShare_RejectsNoAuth(t *testing.T) {
 	h, _ := testHandler(t)
 	rr := httptest.NewRecorder()
 
-	h.handleImportFrostShare(rr, importRequest(t, validBundle()))
+	h.handleImportFrostShare(rr, importRequest(t, newBundle(t)))
 
 	if rr.Code != http.StatusUnauthorized {
 		t.Errorf("import without auth: got %d, want 401; body: %s", rr.Code, rr.Body.String())
@@ -72,7 +62,7 @@ func TestHandleImportFrostShare_RejectsNoAuth(t *testing.T) {
 // The severe half: writing a share into somebody else's existing threshold key.
 func TestHandleImportFrostShare_RefusesWriteIntoAnotherOwnersKey(t *testing.T) {
 	h, store := frostEnabledHandler(t)
-	b := validBundle()
+	b := newBundle(t)
 	groupPub, _ := hex.DecodeString(b.GroupPublicKey)
 	pubkey := hex.EncodeToString(groupPub[1:])
 
@@ -98,21 +88,21 @@ func TestHandleImportFrostShare_RefusesWriteIntoAnotherOwnersKey(t *testing.T) {
 // succeeds AND the key it creates carries their id rather than an empty one.
 func TestHandleImportFrostShare_OwnerAdmittedAndKeyIsOwned(t *testing.T) {
 	h, store := frostEnabledHandler(t)
-	b := validBundle()
+	b := newBundle(t)
 	req := importRequest(t, b)
 	addAuthHeader(t, h, req)
 	rr := httptest.NewRecorder()
 
 	h.handleImportFrostShare(rr, req)
 
-	if rr.Code == http.StatusUnauthorized || rr.Code == http.StatusNotFound {
+	if rr.Code != http.StatusOK {
 		t.Fatalf("the legitimate caller was refused: got %d; body: %s", rr.Code, rr.Body.String())
 	}
 
 	groupPub, _ := hex.DecodeString(b.GroupPublicKey)
 	key, err := store.GetFrostKeyByPubkey(context.Background(), hex.EncodeToString(groupPub[1:]))
 	if err != nil || key == nil {
-		t.Skipf("import did not reach key creation (status %d); ownership assertion needs a fuller bundle", rr.Code)
+		t.Fatalf("the imported key was not stored: %v", err)
 	}
 	if key.OwnerID == "" {
 		t.Error("imported key has an EMPTY OwnerID: it is exempt from the sign and export guards")

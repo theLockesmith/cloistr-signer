@@ -29,6 +29,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/ratelimit"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/seal"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/sessionstore"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/signer"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/vault"
@@ -126,7 +127,7 @@ func main() {
 		slog.Info("NIP-42 relay auth enabled with explicit key")
 	} else if signerPrivkey != "" {
 		relayClient.SetAuthKey(signerPrivkey)
-		slog.Info("NIP-42 relay auth enabled with signer identity", "pubkey", signerPubkey[:16]+"...")
+		slog.Info("NIP-42 relay auth enabled with signer identity", "pubkey", shorten.ID(signerPubkey))
 	} else {
 		slog.Warn("no relay auth key available for NIP-42 auth")
 	}
@@ -346,12 +347,12 @@ func main() {
 		if err == nil {
 			adminHandler.SetSignerKey(pubkey, cfg.RelayAuthKey)
 			nip46Signer.SetServiceKey(pubkey, cfg.RelayAuthKey)
-			slog.Info("admin handler using explicit relay auth key", "pubkey", pubkey[:16]+"...")
+			slog.Info("admin handler using explicit relay auth key", "pubkey", shorten.ID(pubkey))
 		}
 	} else if signerPrivkey != "" {
 		adminHandler.SetSignerKey(signerPubkey, signerPrivkey)
 		nip46Signer.SetServiceKey(signerPubkey, signerPrivkey)
-		slog.Info("admin handler using signer identity", "pubkey", signerPubkey[:16]+"...")
+		slog.Info("admin handler using signer identity", "pubkey", shorten.ID(signerPubkey))
 	} else {
 		// Not fatal: admin notifications are optional. But say so, because the
 		// alternative used to be silently signing as the user.
@@ -363,8 +364,10 @@ func main() {
 		slog.Warn("failed to start admin handler", "error", err)
 	}
 
-	// Initialize distributed DKG and remote signer if encryption is enabled and we have a signer identity
-	if encryptor != nil && signerPrivkey != "" {
+	// Initialize distributed DKG and remote signer if switched on, encryption is enabled and we have a signer identity
+	if !cfg.DistributedFrost {
+		slog.Info("distributed FROST off: not listening for key generation or co-sign messages")
+	} else if encryptor != nil && signerPrivkey != "" {
 		frostEncAdapter := &frostEncryptorAdapter{enc: encryptor}
 
 		// Initialize distributed DKG
@@ -379,7 +382,7 @@ func main() {
 					slog.Warn("distributed DKG listener stopped", "error", err)
 				}
 			}()
-			slog.Info("distributed DKG enabled", "pubkey", signerPubkey[:16]+"...")
+			slog.Info("distributed DKG enabled", "pubkey", shorten.ID(signerPubkey))
 		}
 
 		// Initialize remote signer for distributed signing
@@ -394,7 +397,7 @@ func main() {
 					slog.Warn("remote signer listener stopped", "error", err)
 				}
 			}()
-			slog.Info("distributed FROST signing enabled", "pubkey", signerPubkey[:16]+"...")
+			slog.Info("distributed FROST signing enabled", "pubkey", shorten.ID(signerPubkey))
 		}
 	}
 

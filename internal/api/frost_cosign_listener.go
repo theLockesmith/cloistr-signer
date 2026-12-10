@@ -14,6 +14,8 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 )
 
 // FrostCosignListenerRegisterRequest is the SPA → signer request body.
@@ -48,7 +50,7 @@ func (h *Handler) handleFrostCosignListenerRegister(w http.ResponseWriter, r *ht
 	if h.signer != nil {
 		h.signer.RegisterCosignListener(claims.UserID, pk)
 	}
-	slog.Info("cosign listener registered", "user_id", claims.UserID, "pubkey", pk[:16]+"...")
+	slog.Info("cosign listener registered", "user_id", claims.UserID, "pubkey", shorten.ID(pk))
 	h.jsonResponse(w, http.StatusOK, map[string]string{"status": "registered"})
 }
 

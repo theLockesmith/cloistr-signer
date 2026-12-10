@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/frost"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -198,7 +199,7 @@ func (h *Handler) handleFrostUserDKGFinalize(w http.ResponseWriter, r *http.Requ
 	slog.Info("frost user-dkg finalize succeeded",
 		"user_id", claims.UserID,
 		"key_id", keyID,
-		"pubkey", pubkeyHex[:16]+"...",
+		"pubkey", shorten.ID(pubkeyHex),
 	)
 
 	h.jsonResponse(w, http.StatusOK, FrostUserDKGFinalizeResponse{

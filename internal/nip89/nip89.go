@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nbd-wtf/go-nostr"
+
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 )
 
 const (
@@ -117,7 +119,7 @@ func (p *Publisher) PublishHandler(ctx context.Context, info *AppHandlerInfo) er
 				return
 			}
 
-			slog.Info("published NIP-89 handler announcement", "relay", url, "event_id", event.ID[:16]+"...")
+			slog.Info("published NIP-89 handler announcement", "relay", url, "event_id", shorten.ID(event.ID))
 		}(relayURL)
 	}
 

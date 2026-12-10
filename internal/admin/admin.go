@@ -15,6 +15,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nip05"
 	relay "git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nostr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -96,7 +97,7 @@ func (h *Handler) Start(ctx context.Context) error {
 
 	slog.Info("subscribing to admin DM commands",
 		"admin_count", len(h.config.Auth.AdminPubkeys),
-		"signer_pubkey", h.signerPubkey[:16]+"...",
+		"signer_pubkey", shorten.ID(h.signerPubkey),
 	)
 
 	go h.relayClient.SubscribeWithReconnect(ctx, filters, h.handleEvent)
@@ -156,7 +157,7 @@ func (h *Handler) handleEvent(event *nostr.Event) {
 
 	// Verify sender is an admin
 	if !h.isAdmin(event.PubKey) {
-		slog.Debug("ignoring DM from non-admin", "pubkey", event.PubKey[:16]+"...")
+		slog.Debug("ignoring DM from non-admin", "pubkey", shorten.ID(event.PubKey))
 		return
 	}
 
@@ -196,7 +197,7 @@ func (h *Handler) handleEvent(event *nostr.Event) {
 	}
 
 	slog.Info("received admin command",
-		"from", event.PubKey[:16]+"...",
+		"from", shorten.ID(event.PubKey),
 		"command", truncate(decrypted, 50),
 	)
 
@@ -350,7 +351,7 @@ func (h *Handler) cmdGetKeys(ctx context.Context) string {
 		sb.WriteString(fmt.Sprintf("• %s\n  ID: %s\n  Pubkey: %s\n  Created: %s\n\n",
 			key.Name,
 			key.ID,
-			key.Pubkey[:16]+"..."+key.Pubkey[len(key.Pubkey)-8:],
+			shorten.ID(key.Pubkey)+key.Pubkey[len(key.Pubkey)-8:],
 			key.CreatedAt.Format("2006-01-02 15:04"),
 		))
 	}
@@ -423,7 +424,7 @@ func (h *Handler) cmdCreateKey(ctx context.Context, name string) string {
 	// Register with signer for immediate use
 	h.keyCreator.RegisterKey(pubkey, privateKey)
 
-	slog.Info("admin created key", "name", name, "pubkey", pubkey[:16]+"...")
+	slog.Info("admin created key", "name", name, "pubkey", shorten.ID(pubkey))
 
 	return fmt.Sprintf(`✅ Key Created
 
@@ -487,8 +488,8 @@ func (h *Handler) cmdListPending(ctx context.Context) string {
 			req.ID,
 			req.Method,
 			kindInfo,
-			req.ClientPubkey[:16]+"...",
-			req.KeyPubkey[:16]+"...",
+			shorten.ID(req.ClientPubkey),
+			shorten.ID(req.KeyPubkey),
 			req.ExpiresAt.Format("15:04:05"),
 		))
 	}
@@ -518,7 +519,7 @@ func (h *Handler) cmdApprove(ctx context.Context, requestID string) string {
 	return fmt.Sprintf("✅ Request approved: %s\nMethod: %s\nClient: %s",
 		requestID,
 		req.Method,
-		req.ClientPubkey[:16]+"...",
+		shorten.ID(req.ClientPubkey),
 	)
 }
 
@@ -542,7 +543,7 @@ func (h *Handler) cmdDeny(ctx context.Context, requestID string) string {
 	return fmt.Sprintf("❌ Request denied: %s\nMethod: %s\nClient: %s",
 		requestID,
 		req.Method,
-		req.ClientPubkey[:16]+"...",
+		shorten.ID(req.ClientPubkey),
 	)
 }
 
@@ -567,7 +568,7 @@ func (h *Handler) cmdListUsers(ctx context.Context) string {
 
 		sb.WriteString(fmt.Sprintf("• %s\n  ID: %s\n  Email: %s\n  MFA: %s\n  Created: %s\n\n",
 			user.Username,
-			user.ID[:16]+"...",
+			shorten.ID(user.ID),
 			user.Email,
 			mfaStatus,
 			user.CreatedAt.Format("2006-01-02"),
@@ -642,7 +643,7 @@ func (h *Handler) sendDM(ctx context.Context, signerPubkey, privateKey, recipien
 			// For DMs, publish to recipient's all relays (both read and write)
 			relaysToPublish = prefs.AllRelays()
 			slog.Debug("using recipient relay preferences",
-				"recipient", recipientPubkey[:16]+"...",
+				"recipient", shorten.ID(recipientPubkey),
 				"relays", relaysToPublish,
 				"source", prefs.Source,
 			)
@@ -655,7 +656,7 @@ func (h *Handler) sendDM(ctx context.Context, signerPubkey, privateKey, recipien
 		for _, relayURL := range relaysToPublish {
 			if err := h.relayClient.PublishToRelay(ctx, relayURL, &event); err != nil {
 				slog.Debug("failed to publish DM to recipient relay",
-					"recipient", recipientPubkey[:16]+"...",
+					"recipient", shorten.ID(recipientPubkey),
 					"relay", relayURL,
 					"error", err,
 				)
@@ -674,7 +675,7 @@ func (h *Handler) sendDM(ctx context.Context, signerPubkey, privateKey, recipien
 	}
 
 	slog.Debug("sent admin DM response",
-		"to", recipientPubkey[:16]+"...",
+		"to", shorten.ID(recipientPubkey),
 		"used_prefs", len(relaysToPublish) > 0 && published,
 	)
 }

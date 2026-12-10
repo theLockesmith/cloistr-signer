@@ -22,6 +22,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/discovery"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/logintime"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/seal"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -185,7 +186,7 @@ func parseEventPreview(eventJSON string) *EventPreview {
 			if len(tag[1]) == 64 {
 				npub, _ := nip19.EncodePublicKey(tag[1])
 				if npub != "" {
-					preview.Mentions = append(preview.Mentions, npub[:16]+"...")
+					preview.Mentions = append(preview.Mentions, shorten.ID(npub))
 				}
 			}
 		case "e":

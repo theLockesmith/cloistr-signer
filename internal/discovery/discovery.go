@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 )
 
 // RelayInfo represents a relay with read/write capabilities
@@ -261,7 +263,7 @@ func truncatePubkeyForLog(pubkey string) string {
 		return ""
 	}
 	if len(pubkey) > 16 {
-		return pubkey[:16] + "..."
+		return shorten.ID(pubkey)
 	}
 	return pubkey
 }

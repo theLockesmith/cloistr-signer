@@ -25,6 +25,7 @@ import (
 	relay "git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nostr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/proxy"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip04"
@@ -161,6 +162,20 @@ func (s *Signer) SetClaimer(c *claim.Claimer) {
 	s.claimer = c
 }
 
+// isPubkey reports whether s has the form every stored pubkey should have: 32
+// bytes of lowercase hex.
+func isPubkey(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // Start begins listening for NIP-46 requests
 func (s *Signer) Start(ctx context.Context) error {
 	s.ctx, s.cancel = context.WithCancel(ctx)
@@ -182,6 +197,10 @@ func (s *Signer) Start(ctx context.Context) error {
 	s.keysLock.Lock()
 	vaultKeyCount := 0
 	for _, key := range keys {
+		if !isPubkey(key.Pubkey) {
+			slog.Error("key skipped: its stored pubkey is malformed", "key_id", key.ID)
+			continue
+		}
 		// Store per-key relay configuration and proxy metadata FIRST. This must happen
 		// even for Vault-encrypted keys, whose private material is not available until
 		// the user logs in: previously the vault `continue` below skipped these
@@ -206,12 +225,12 @@ func (s *Signer) Start(ctx context.Context) error {
 			if method := crypto.DetectEncryptionMethod(privateKey); method.UserHeld() {
 				vaultKeyCount++
 				slog.Debug("skipping user-held key at startup",
-					"pubkey", key.Pubkey[:16]+"...", "method", string(method))
+					"pubkey", shorten.ID(key.Pubkey), "method", string(method))
 				continue
 			}
 			decrypted, err := s.serverHeldKey(privateKey)
 			if err != nil {
-				slog.Error("key not loaded", "pubkey", key.Pubkey[:16]+"...", "error", err)
+				slog.Error("key not loaded", "pubkey", shorten.ID(key.Pubkey), "error", err)
 				continue
 			}
 			s.keys[key.Pubkey] = decrypted
@@ -221,11 +240,7 @@ func (s *Signer) Start(ctx context.Context) error {
 		// keys are not skipped). Only the load-confirmation log belongs here, since it
 		// applies to keys whose private material actually made it into the runtime map.
 		if key.IsProxy() {
-			upstreamShort := "unknown"
-			if key.UpstreamPubkey != "" && len(key.UpstreamPubkey) >= 16 {
-				upstreamShort = key.UpstreamPubkey[:16] + "..."
-			}
-			slog.Info("loaded proxy key", "pubkey", key.Pubkey[:16]+"...", "upstream", upstreamShort)
+			slog.Info("loaded proxy key", "pubkey", shorten.ID(key.Pubkey), "upstream", shorten.ID(key.UpstreamPubkey))
 		}
 	}
 	s.keysLock.Unlock()
@@ -252,8 +267,12 @@ func (s *Signer) Start(ctx context.Context) error {
 	} else {
 		s.keysLock.Lock()
 		for _, fk := range frostKeys {
+			if !isPubkey(fk.Pubkey) {
+				slog.Error("FROST key skipped: its stored pubkey is malformed", "key_id", fk.ID)
+				continue
+			}
 			s.frostKeys[fk.Pubkey] = fk.ID
-			slog.Info("loaded FROST key", "pubkey", fk.Pubkey[:16]+"...", "threshold", fk.Threshold, "total", fk.TotalShares)
+			slog.Info("loaded FROST key", "pubkey", shorten.ID(fk.Pubkey), "threshold", fk.Threshold, "total", fk.TotalShares)
 		}
 		s.keysLock.Unlock()
 		if len(frostKeys) > 0 {
@@ -287,7 +306,7 @@ func (s *Signer) prewarmKeyRelayClients() {
 
 	for pubkey, privateKey := range keysToWarm {
 		relays := keyRelaysCopy[pubkey]
-		slog.Info("pre-warming relay client", "pubkey", pubkey[:16]+"...")
+		slog.Info("pre-warming relay client", "pubkey", shorten.ID(pubkey))
 		s.keyRelayManager.GetClient(s.ctx, pubkey, privateKey, relays)
 	}
 	slog.Info("finished pre-warming relay clients", "count", len(keysToWarm))
@@ -327,7 +346,7 @@ func (s *Signer) refreshSubscription() {
 		_, hasRegular := currentKeys[pubkey]
 		_, hasFrost := frostPubkeys[pubkey]
 		if !hasRegular && !hasFrost {
-			slog.Info("canceling subscription for removed key", "pubkey", pubkey[:16]+"...")
+			slog.Info("canceling subscription for removed key", "pubkey", shorten.ID(pubkey))
 			cancel()
 			delete(s.subCancels, pubkey)
 		}
@@ -367,7 +386,7 @@ func (s *Signer) refreshSubscription() {
 			if subCtx.Err() != nil {
 				return
 			}
-			slog.Info("starting per-key authenticated subscription", "pubkey", pubkey[:16]+"...", "relays", len(keyClient.GetConnectedRelays()))
+			slog.Info("starting per-key authenticated subscription", "pubkey", shorten.ID(pubkey), "relays", len(keyClient.GetConnectedRelays()))
 			keyClient.SubscribeWithAuth(subCtx, filters, s.handleEventWithRelay)
 		}(pubkey)
 	}
@@ -392,7 +411,7 @@ func (s *Signer) refreshSubscription() {
 			Tags:  nostr.TagMap{"p": []string{pubkey}},
 		}}
 
-		slog.Info("starting FROST key subscription (unauthenticated)", "pubkey", pubkey[:16]+"...")
+		slog.Info("starting FROST key subscription (unauthenticated)", "pubkey", shorten.ID(pubkey))
 
 		// FROST keys use main relay client (may not work on HAVEN relays without auth)
 		go s.relayClient.SubscribeWithRelayInfoReconnect(subCtx, filters, s.handleEventWithRelay)
@@ -492,10 +511,10 @@ func (s *Signer) warmKeyRelayClient(pubkey, privateKeyHex string) {
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				slog.Error("panic while warming relay client", "pubkey", pubkey[:16]+"...", "panic", r)
+				slog.Error("panic while warming relay client", "pubkey", shorten.ID(pubkey), "panic", r)
 			}
 		}()
-		slog.Debug("warming relay client on key registration", "pubkey", pubkey[:16]+"...")
+		slog.Debug("warming relay client on key registration", "pubkey", shorten.ID(pubkey))
 		s.keyRelayManager.GetClient(s.ctx, pubkey, privateKeyHex, relays)
 	}()
 }
@@ -536,7 +555,7 @@ func (s *Signer) evictIfKeyDeleted(ctx context.Context, pubkey string) bool {
 		return false
 	}
 	s.UnregisterKey(pubkey)
-	slog.Info("evicted a key whose account no longer exists", "pubkey", pubkey[:16]+"...")
+	slog.Info("evicted a key whose account no longer exists", "pubkey", shorten.ID(pubkey))
 	return true
 }
 
@@ -613,6 +632,12 @@ func (s *Signer) handleEventWithRelay(event *nostr.Event, sourceRelay string) {
 		return
 	}
 
+	// Duplicates and claims go by the ID, so it must belong to the content.
+	if !event.CheckID() {
+		slog.Warn("event dropped: its ID does not match its content", "relay", sourceRelay)
+		return
+	}
+
 	// Deduplicate events - same event may arrive from multiple relays
 	// We only want to process it once (from the first relay that delivers it)
 	s.seenEventsLock.Lock()
@@ -638,7 +663,7 @@ func (s *Signer) handleEventWithRelay(event *nostr.Event, sourceRelay string) {
 	// when using same-instance proxy keys
 	if _, isOurKey := s.keys[event.PubKey]; isOurKey {
 		s.keysLock.RUnlock()
-		slog.Debug("ignoring event from our own key", "event_id", event.ID, "author", event.PubKey[:16]+"...")
+		slog.Debug("ignoring event from our own key", "event_id", event.ID, "author", shorten.ID(event.PubKey))
 		return
 	}
 
@@ -688,8 +713,8 @@ func (s *Signer) decryptAndDispatch(event *nostr.Event, targetPubkey, privateKey
 	requestStart := time.Now()
 
 	slog.Info("received NIP-46 request",
-		"from", clientPubkey[:16]+"...",
-		"to", targetPubkey[:16]+"...",
+		"from", shorten.ID(clientPubkey),
+		"to", shorten.ID(targetPubkey),
 		"event_id", event.ID,
 		"source_relay", sourceRelay,
 		"event_created", time.Unix(int64(event.CreatedAt), 0).Format(time.RFC3339),
@@ -783,14 +808,14 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 	if permErr == nil {
 		// Check if method is allowed
 		if !s.isMethodAllowed(perm, request.Method) {
-			slog.Warn("method not allowed", "method", request.Method, "client", clientPubkey[:16]+"...")
+			slog.Warn("method not allowed", "method", request.Method, "client", shorten.ID(clientPubkey))
 			s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, "method not allowed", useNIP44)
 			return
 		}
 
 		// Check if this permission requires approval (hybrid mode)
 		if s.shouldRequireApproval(ctx, targetPubkey, perm) {
-			slog.Info("permission requires approval", "client", clientPubkey[:16]+"...", "method", request.Method)
+			slog.Info("permission requires approval", "client", shorten.ID(clientPubkey), "method", request.Method)
 			s.handlePendingApproval(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request, perm, useNIP44)
 			return
 		}
@@ -832,7 +857,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 	// ErrNotAuthorized for "expired" and for "never existed" alike.
 	// ErrPermissionExpired wraps ErrNotAuthorized, so nothing else changes.
 	if errors.Is(permErr, storage.ErrPermissionExpired) {
-		slog.Warn("grant expired", "client", clientPubkey[:16]+"...", "method", request.Method)
+		slog.Warn("grant expired", "client", shorten.ID(clientPubkey), "method", request.Method)
 		s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, "grant expired", useNIP44)
 		return
 	}
@@ -846,7 +871,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 			_, err := s.storage.ValidateBunkerSecret(ctx, targetPubkey, secret)
 			if err == nil {
 				// Valid secret - auto-approve and create persistent permission
-				slog.Info("auto-approving connect with valid bunker secret", "client", clientPubkey[:16]+"...")
+				slog.Info("auto-approving connect with valid bunker secret", "client", shorten.ID(clientPubkey))
 				fullPerm := &storage.Permission{
 					KeyID:      targetPubkey,
 					UserPubkey: clientPubkey,
@@ -873,7 +898,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 				return
 			}
 			// Invalid secret - log but continue to normal flow
-			slog.Warn("invalid bunker secret provided", "client", clientPubkey[:16]+"...")
+			slog.Warn("invalid bunker secret provided", "client", shorten.ID(clientPubkey))
 		}
 	}
 
@@ -881,7 +906,7 @@ func (s *Signer) processRequest(ctx context.Context, targetPubkey, privateKey, c
 	// temporary Methods:["*"] permission when RequireApproval was false, letting
 	// any relay peer sign with any held key.
 	if !s.shouldRequireApproval(ctx, targetPubkey, nil) {
-		slog.Warn("unknown client refused (no grant exists)", "client", clientPubkey[:16]+"...", "method", request.Method)
+		slog.Warn("unknown client refused (no grant exists)", "client", shorten.ID(clientPubkey), "method", request.Method)
 		s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, "unauthorized", useNIP44)
 		return
 	}
@@ -911,13 +936,13 @@ func (s *Signer) handlePendingApproval(ctx context.Context, targetPubkey, privat
 	timeout := time.Duration(s.config.Auth.AuthorizationTimeout) * time.Second
 	approved, approvedPerm, err := s.waitForAuthorization(ctx, reqCtx, timeout)
 	if err != nil {
-		slog.Warn("authorization failed", "client", clientPubkey[:16]+"...", "error", err)
+		slog.Warn("authorization failed", "client", shorten.ID(clientPubkey), "error", err)
 		s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, "authorization timeout", useNIP44)
 		return
 	}
 
 	if !approved {
-		slog.Info("request denied by admin", "client", clientPubkey[:16]+"...", "method", request.Method)
+		slog.Info("request denied by admin", "client", shorten.ID(clientPubkey), "method", request.Method)
 		s.sendError(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, "request denied", useNIP44)
 		return
 	}
@@ -944,7 +969,7 @@ func (s *Signer) handlePendingApproval(ctx context.Context, targetPubkey, privat
 		return
 	}
 
-	slog.Info("request approved and processed", "method", request.Method, "client", clientPubkey[:16]+"...")
+	slog.Info("request approved and processed", "method", request.Method, "client", shorten.ID(clientPubkey))
 	s.sendResult(ctx, targetPubkey, privateKey, clientPubkey, sourceRelay, request.ID, result, useNIP44)
 }
 
@@ -1182,7 +1207,7 @@ func (s *Signer) handleConnect(ctx context.Context, targetPubkey, clientPubkey s
 	vaultToken := s.lookupVaultTokenForKey(ctx, targetPubkey)
 
 	session := &storage.Session{
-		ID:           fmt.Sprintf("%s:%s", targetPubkey[:8], clientPubkey[:8]),
+		ID:           fmt.Sprintf("%s:%s", shorten.To(targetPubkey, 8), shorten.To(clientPubkey, 8)),
 		KeyID:        targetPubkey,
 		ClientPubkey: clientPubkey,
 		Permissions:  perm.Methods,
@@ -1334,8 +1359,8 @@ func (s *Signer) handleProxyRequest(ctx context.Context, targetPubkey, privateKe
 	// Forward the request
 	slog.Info("forwarding request to upstream",
 		"method", req.Method,
-		"upstream", conn.URI.SignerPubkey[:16]+"...",
-		"original_client", clientPubkey[:16]+"...",
+		"upstream", shorten.ID(conn.URI.SignerPubkey),
+		"original_client", shorten.ID(clientPubkey),
 	)
 
 	response, err := conn.SendRequest(ctx, req.Method, req.Params)
@@ -1475,7 +1500,7 @@ func (s *Signer) handleSignEvent(ctx context.Context, targetPubkey, privateKey, 
 		defer applyDisposableJitter()
 	} else if event.Kind == 4 {
 		slog.Warn("kind:4 (NIP-04 DM) signed on non-disposable key; consider NIP-17 (kind:1059) for stronger metadata privacy",
-			"key_pubkey", targetPubkey[:16]+"...")
+			"key_pubkey", shorten.ID(targetPubkey))
 	}
 
 	// FROST-user key dispatch: instead of ECDSA signing with a local
@@ -1504,7 +1529,7 @@ func (s *Signer) handleSignEvent(ctx context.Context, targetPubkey, privateKey, 
 		return "", err
 	}
 
-	slog.Info("signed event", "kind", event.Kind, "id", event.ID[:16]+"...")
+	slog.Info("signed event", "kind", event.Kind, "id", shorten.ID(event.ID))
 	return string(data), nil
 }
 
@@ -1610,7 +1635,7 @@ func (s *Signer) publishCosignRequest(ctx context.Context, payload *CosignReques
 	slog.Info("published cosign request",
 		"session_id", payload.SessionID,
 		"key_id", payload.KeyID,
-		"client_pubkey", clientPubkey[:16]+"...",
+		"client_pubkey", shorten.ID(clientPubkey),
 		"published_to", published,
 	)
 	return signerPubkey, nil
@@ -1702,15 +1727,15 @@ func (s *Signer) handleFrostUserSignEvent(ctx context.Context, key *storage.Key,
 
 	share, err := s.storage.GetFrostUserShareByKeyID(ctx, key.ID)
 	if err != nil {
-		return "", fmt.Errorf("frost user share not found for key %s: %w", key.Pubkey[:16]+"...", err)
+		return "", fmt.Errorf("frost user share not found for key %s: %w", shorten.ID(key.Pubkey), err)
 	}
 	if len(share.EncryptedUserShareAtDkg) == 0 || share.UserVerificationShareHex == "" {
-		return "", fmt.Errorf("frost user share for %s predates recovery-material support; cannot cosign", key.Pubkey[:16]+"...")
+		return "", fmt.Errorf("frost user share for %s predates recovery-material support; cannot cosign", shorten.ID(key.Pubkey))
 	}
 
 	vaultToken := s.lookupVaultTokenForKey(ctx, key.Pubkey)
 	if vaultToken == "" {
-		return "", fmt.Errorf("FROST key %s: no active web session with vault_token — log into signer.cloistr.xyz first", key.Pubkey[:16]+"...")
+		return "", fmt.Errorf("FROST key %s: no active web session with vault_token — log into signer.cloistr.xyz first", shorten.ID(key.Pubkey))
 	}
 
 	// Compute event hash (BIP-340 sighash used for cosigning).
@@ -1842,7 +1867,7 @@ func (s *Signer) handleFrostUserSignEvent(ctx context.Context, key *storage.Key,
 	if err != nil {
 		return "", err
 	}
-	slog.Info("FROST-signed event via cosign", "kind", event.Kind, "id", event.ID[:16]+"...", "key", key.Pubkey[:16]+"...")
+	slog.Info("FROST-signed event via cosign", "kind", event.Kind, "id", shorten.ID(event.ID), "key", shorten.ID(key.Pubkey))
 	return string(data), nil
 }
 
@@ -1908,7 +1933,7 @@ func (s *Signer) handleBatchSign(ctx context.Context, targetPubkey, privateKey s
 			stripFingerprintTags(&event)
 		} else if event.Kind == 4 {
 			slog.Warn("kind:4 (NIP-04 DM) signed on non-disposable key in batch; consider NIP-17 (kind:1059) for stronger metadata privacy",
-				"key_pubkey", targetPubkey[:16]+"...",
+				"key_pubkey", shorten.ID(targetPubkey),
 				"index", i)
 		}
 
@@ -1948,7 +1973,7 @@ func (s *Signer) handleNIP04Encrypt(ctx context.Context, targetPubkey, privateKe
 	}
 
 	slog.Warn("nip04_encrypt called; consider nip44_encrypt with NIP-17 gift-wrap for stronger metadata privacy",
-		"key_pubkey", targetPubkey[:16]+"...")
+		"key_pubkey", shorten.ID(targetPubkey))
 
 	thirdPartyPubkey := params[0]
 	plaintext := params[1]
@@ -2155,7 +2180,7 @@ func (s *Signer) sendResponse(ctx context.Context, signerPubkey, privateKey, cli
 
 	slog.Info("sent response",
 		"request_id", response.ID,
-		"to", clientPubkey[:16]+"...",
+		"to", shorten.ID(clientPubkey),
 		"relay", successRelay,
 		"event_id", event.ID,
 		"has_error", response.Error != "",
@@ -2233,7 +2258,7 @@ func (s *Signer) resolveSigningKey(ctx context.Context, pubkey string) (string, 
 	}
 	decrypted, decErr := s.serverHeldKey(material)
 	if decErr != nil {
-		slog.Error("key not loaded on demand", "pubkey", pubkey[:16]+"...", "error", decErr)
+		slog.Error("key not loaded on demand", "pubkey", shorten.ID(pubkey), "error", decErr)
 		return "", false
 	}
 	material = decrypted
@@ -2243,7 +2268,7 @@ func (s *Signer) resolveSigningKey(ctx context.Context, pubkey string) (string, 
 	s.keys[pubkey] = material
 	s.keysLock.Unlock()
 
-	slog.Info("loaded key on demand (not in this pod's memory)", "pubkey", pubkey[:16]+"...")
+	slog.Info("loaded key on demand (not in this pod's memory)", "pubkey", shorten.ID(pubkey))
 	return material, true
 }
 
@@ -2255,8 +2280,8 @@ func (s *Signer) SendNostrConnectResponse(ctx context.Context, signerPubkey, cli
 		// session had already been approved with a 200, so the client sat
 		// waiting for an ack that was never sent. Log loudly enough to alert on.
 		slog.Error("key not found for nostrconnect, client will get NO response",
-			"pubkey", signerPubkey[:16]+"...",
-			"client", clientPubkey[:16]+"...",
+			"pubkey", shorten.ID(signerPubkey),
+			"client", shorten.ID(clientPubkey),
 			"hint", "user-held key not unlocked on this replica, or key missing from storage")
 		return
 	}
@@ -2309,7 +2334,7 @@ func (s *Signer) SendNostrConnectResponse(ctx context.Context, signerPubkey, cli
 	// a locked key, and must be as visible.
 	if s.relayClient == nil {
 		slog.Error("no relay client; nostrconnect ack cannot be sent, client will get NO response",
-			"relay", relayURL, "client", clientPubkey[:16]+"...")
+			"relay", relayURL, "client", shorten.ID(clientPubkey))
 		return
 	}
 
@@ -2320,7 +2345,7 @@ func (s *Signer) SendNostrConnectResponse(ctx context.Context, signerPubkey, cli
 	}
 
 	slog.Info("sent nostrconnect response",
-		"to", clientPubkey[:16]+"...",
+		"to", shorten.ID(clientPubkey),
 		"relay", relayURL, // as the client requested it
 		"dialed_relay", s.relayClient.DialURL(relayURL),
 		"event_id", event.ID,
@@ -2458,7 +2483,7 @@ POST /api/v1/requests/{id}/deny`,
 		built, err := s.buildAdminNotification(adminPubkey, message)
 		if err != nil {
 			slog.Error("failed to build admin notification",
-				"admin", adminPubkey[:16]+"...",
+				"admin", shorten.ID(adminPubkey),
 				"error", err,
 			)
 			continue
@@ -2474,7 +2499,7 @@ POST /api/v1/requests/{id}/deny`,
 				// This ensures the DM reaches their inbox regardless of read/write split
 				relaysToPublish = prefs.AllRelays()
 				slog.Debug("using admin relay preferences",
-					"admin", adminPubkey[:16]+"...",
+					"admin", shorten.ID(adminPubkey),
 					"relays", relaysToPublish,
 					"source", prefs.Source,
 				)
@@ -2487,7 +2512,7 @@ POST /api/v1/requests/{id}/deny`,
 			for _, relayURL := range relaysToPublish {
 				if err := s.relayClient.PublishToRelay(ctx, relayURL, &event); err != nil {
 					slog.Debug("failed to publish to admin relay",
-						"admin", adminPubkey[:16]+"...",
+						"admin", shorten.ID(adminPubkey),
 						"relay", relayURL,
 						"error", err,
 					)
@@ -2501,7 +2526,7 @@ POST /api/v1/requests/{id}/deny`,
 		if !published {
 			if err := s.relayClient.Publish(ctx, &event); err != nil {
 				slog.Error("failed to publish admin notification",
-					"admin", adminPubkey[:16]+"...",
+					"admin", shorten.ID(adminPubkey),
 					"error", err,
 				)
 				continue
@@ -2509,9 +2534,9 @@ POST /api/v1/requests/{id}/deny`,
 		}
 
 		slog.Info("sent authorization notification to admin",
-			"admin", adminPubkey[:16]+"...",
+			"admin", shorten.ID(adminPubkey),
 			"method", request.Method,
-			"client", clientPubkey[:16]+"...",
+			"client", shorten.ID(clientPubkey),
 			"used_prefs", len(relaysToPublish) > 0 && published,
 		)
 	}
@@ -2574,7 +2599,7 @@ func (s *Signer) removePendingContext(requestID string) {
 // waitForAuthorization creates a pending request and waits for approval/denial
 func (s *Signer) waitForAuthorization(ctx context.Context, reqCtx *pendingRequestContext, timeout time.Duration) (bool, *storage.Permission, error) {
 	// Generate a unique request ID
-	requestID := fmt.Sprintf("%s:%s:%d", reqCtx.targetPubkey[:8], reqCtx.clientPubkey[:8], time.Now().UnixNano())
+	requestID := fmt.Sprintf("%s:%s:%d", shorten.To(reqCtx.targetPubkey, 8), shorten.To(reqCtx.clientPubkey, 8), time.Now().UnixNano())
 
 	// Extract event kind if this is a sign_event request
 	var eventKind *int
@@ -2621,7 +2646,7 @@ func (s *Signer) waitForAuthorization(ctx context.Context, reqCtx *pendingReques
 	slog.Info("waiting for authorization",
 		"request_id", requestID,
 		"method", reqCtx.request.Method,
-		"client", reqCtx.clientPubkey[:16]+"...",
+		"client", shorten.ID(reqCtx.clientPubkey),
 		"timeout", timeout,
 	)
 
@@ -2642,7 +2667,7 @@ func (s *Signer) waitForAuthorization(ctx context.Context, reqCtx *pendingReques
 			if err == nil {
 				slog.Info("cross-replica approval detected via DB poll",
 					"request_id", requestID,
-					"client", reqCtx.clientPubkey[:16]+"...",
+					"client", shorten.ID(reqCtx.clientPubkey),
 				)
 				return true, perm, nil
 			}

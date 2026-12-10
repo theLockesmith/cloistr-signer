@@ -10,9 +10,9 @@ import (
 	"time"
 
 	frostlib "github.com/bytemare/frost"
-	"github.com/bytemare/secret-sharing/keys"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nostr"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 )
 
 // RemoteSigner coordinates FROST signing with remote share holders
@@ -149,19 +149,9 @@ func (r *RemoteSigner) SignWithRemoteShares(ctx context.Context, frostKeyID stri
 	// Start local signing process
 	group := DefaultCiphersuite.Group()
 
-	// Decode key shares and create signers
-	publicKeyShares := make([]*keys.PublicKeyShare, frostKey.TotalShares)
-	verificationPubKeys, err := decodeVerificationShares(frostKey.VerificationShares, group)
+	publicKeyShares, err := storedPublicKeyShares(frostKey)
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode verification shares: %w", err)
-	}
-
-	for i := 0; i < frostKey.TotalShares; i++ {
-		publicKeyShares[i] = &keys.PublicKeyShare{
-			PublicKey: verificationPubKeys[i],
-			ID:        uint16(i + 1),
-			Group:     group,
-		}
+		return nil, err
 	}
 
 	config, err := GetFrostConfiguration(frostKey, publicKeyShares)
@@ -385,7 +375,7 @@ func (r *RemoteSigner) handleSignRequest(senderPubkey string, payload json.RawMe
 		return
 	}
 
-	slog.Info("received signing request", "session_id", req.SessionID, "key_id", req.FrostKeyID[:8])
+	slog.Info("received signing request", "session_id", req.SessionID, "key_id", shorten.To(req.FrostKeyID, 8))
 
 	// Decode incoming commitments
 	commitmentsBytes, err := hex.DecodeString(req.Commitments)
@@ -401,18 +391,9 @@ func (r *RemoteSigner) handleSignRequest(senderPubkey string, payload json.RawMe
 
 	// Set up FROST configuration
 	group := DefaultCiphersuite.Group()
-	publicKeyShares := make([]*keys.PublicKeyShare, frostKey.TotalShares)
-	verificationPubKeys, err := decodeVerificationShares(frostKey.VerificationShares, group)
+	publicKeyShares, err := storedPublicKeyShares(frostKey)
 	if err != nil {
 		return
-	}
-
-	for i := 0; i < frostKey.TotalShares; i++ {
-		publicKeyShares[i] = &keys.PublicKeyShare{
-			PublicKey: verificationPubKeys[i],
-			ID:        uint16(i + 1),
-			Group:     group,
-		}
 	}
 
 	config, err := GetFrostConfiguration(frostKey, publicKeyShares)

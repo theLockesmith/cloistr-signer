@@ -1579,3 +1579,38 @@ func TestRemoteSigner_HandleSignRequest_NoEncryptor(t *testing.T) {
 		t.Errorf("expected 2 DMs sent, got %d", sentCount)
 	}
 }
+
+// A key whose row is incomplete is not used.
+func TestRemoteSigner_ShortKeyID(t *testing.T) {
+	store, client := newTestStorage(), newMockNostrClientRS()
+	rs, err := NewRemoteSigner(store, &testEncryptor{}, nil, nostr.GeneratePrivateKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs.nostrClient = client
+	res, err := NewKeyGenerator(&testEncryptor{}).GenerateKey(&KeyGenConfig{Threshold: 2, TotalShares: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.FrostKey.ID, res.FrostKey.TotalShares = "ab", 9
+	share := res.Shares[0]
+	share.FrostKeyID, share.IsLocal = "ab", true
+	holder, _ := nostr.GetPublicKey(nostr.GeneratePrivateKey())
+	for _, err := range []error{
+		store.CreateFrostKey(context.Background(), res.FrostKey),
+		store.CreateFrostShare(context.Background(), share),
+		store.CreateFrostShare(context.Background(), &FrostShare{ID: "held", FrostKeyID: "ab", ShareIndex: 2, HolderPubkey: holder}),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := storedPublicKeyShares(res.FrostKey); err == nil {
+		t.Error("accepted 3 verification shares for 9 participants")
+	}
+	body, _ := json.Marshal(SignRequestPayload{SessionID: "s", FrostKeyID: "ab", Message: "00", Commitments: ""})
+	rs.handleMessage(holder, &internalNostr.DMMessage{Type: MsgTypeSignRequest, Payload: body})
+	if len(client.sentMessages) != 0 {
+		t.Error("answered a request for an unusable key")
+	}
+}

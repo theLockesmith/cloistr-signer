@@ -53,6 +53,7 @@ import (
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/frost"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nip05"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -204,7 +205,7 @@ func (h *Handler) handleFrostMigrateBInit(w http.ResponseWriter, r *http.Request
 
 	slog.Info("frost migrate B init",
 		"user_id", claims.UserID,
-		"pubkey", pubkey[:16]+"...",
+		"pubkey", shorten.ID(pubkey),
 		"session_id", sessionID)
 
 	h.jsonResponse(w, http.StatusOK, FrostMigrateBInitResponse{
@@ -341,7 +342,7 @@ func (h *Handler) handleFrostMigrateBFinalize(w http.ResponseWriter, r *http.Req
 		Relays:           req.Relays,
 	}
 	if err := h.storage.CreateKey(r.Context(), keyRow); err != nil {
-		slog.Error("migrate B: create key failed", "error", err, "pubkey", session.targetPubkeyHex[:16]+"...")
+		slog.Error("migrate B: create key failed", "error", err, "pubkey", shorten.ID(session.targetPubkeyHex))
 		h.errorResponse(w, http.StatusInternalServerError, "failed to persist key")
 		return
 	}
@@ -373,7 +374,7 @@ func (h *Handler) handleFrostMigrateBFinalize(w http.ResponseWriter, r *http.Req
 	slog.Info("frost migrate B finalized",
 		"user_id", claims.UserID,
 		"key_id", keyID,
-		"pubkey", session.targetPubkeyHex[:16]+"...")
+		"pubkey", shorten.ID(session.targetPubkeyHex))
 
 	h.jsonResponse(w, http.StatusOK, FrostMigrateBFinalizeResponse{
 		KeyID:                      keyID,

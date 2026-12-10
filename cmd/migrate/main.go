@@ -15,6 +15,7 @@ import (
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/vault"
 )
@@ -358,7 +359,7 @@ func ensureUserVaultResources(ctx context.Context, client *vault.Client, userID 
 
 func truncatePubkey(pubkey string) string {
 	if len(pubkey) > 16 {
-		return pubkey[:16] + "..."
+		return shorten.ID(pubkey)
 	}
 	return pubkey
 }
