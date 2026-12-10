@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/auth"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -17,7 +16,7 @@ import (
 // test handler's auth config.
 func makeSessionToken(t *testing.T, h *Handler, userID string) string {
 	t.Helper()
-	token, _, err := auth.GenerateJWT(h.authConfig, userID, "testuser")
+	token, _, err := sessionJWT(h, userID, "testuser")
 	if err != nil {
 		t.Fatalf("makeSessionToken: %v", err)
 	}

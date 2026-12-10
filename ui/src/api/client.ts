@@ -1,3 +1,4 @@
+import type { VerifiedEvent } from 'nostr-tools/pure';
 /**
  * API client for cloistr-signer
  */
@@ -332,6 +333,7 @@ class ApiClient {
     session_id: string;
     p_signer_hex: string;
     r_user_hex: string;
+    proof: VerifiedEvent;
     relays?: string[];
   }): Promise<{
     key_id: string;

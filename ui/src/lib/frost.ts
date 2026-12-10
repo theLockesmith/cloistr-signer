@@ -21,6 +21,7 @@
 //     pubkey: the user has already computed it from the same inputs.
 
 import apiClient from '../api/client';
+import { importProof } from './importProof';
 import {
   storeShare,
   isShareStorageUnlocked,
@@ -245,7 +246,8 @@ export async function migrateKeyToFrostPathA(keyId: string): Promise<CreatedFros
  *
  *   Round 1 (init): reserve target pubkey with the signer, get session
  *   Round 2 (finalize): WASM split → send { p_signer, r_user } → server
- *     verifies p_signer·G + R_user == pubkey·G → persists Key + Share
+ *     verifies p_signer·G + R_user == pubkey·G and a signature by the
+ *     nsec over the session → persists Key + Share
  *
  * Preconditions:
  *   - Caller must be authenticated (apiClient.setToken)
@@ -302,6 +304,7 @@ export async function migrateKeyToFrostPathB(
     session_id: initResp.session_id,
     p_signer_hex: split.p_signer_hex,
     r_user_hex: split.r_user_hex,
+    proof: importProof(cleanNsec, initResp.session_id),
     relays,
   });
 

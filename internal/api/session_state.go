@@ -2,11 +2,13 @@ package api
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"time"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/auth"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/seal"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
 // Session states reported by GET /api/v1/users/session. Clients match on these
@@ -76,8 +78,13 @@ func (h *Handler) handleSessionState(w http.ResponseWriter, r *http.Request) {
 			resp.ExpiresAt = &sess.ExpiresAt
 		}
 	}
-	pubkey, ok := h.resolveSigningPubkey(ctx, claims.UserID)
-	if !ok {
+	pubkey, err := h.resolveSigningPubkey(ctx, claims.UserID)
+	if err != nil {
+		slog.Error("session state: signing pubkey", "user_id", claims.UserID, "error", err)
+		h.errorResponse(w, http.StatusInternalServerError, "failed to resolve identity")
+		return
+	}
+	if pubkey == "" {
 		h.jsonResponse(w, http.StatusOK, resp)
 		return
 	}
@@ -156,16 +163,25 @@ func (h *Handler) handleSessionProbe(w http.ResponseWriter, r *http.Request) {
 		signedOut()
 		return
 	}
-	pubkey, ok := h.resolveSigningPubkey(r.Context(), claims.UserID)
-	if !ok {
-		if user, err := h.storage.GetUser(r.Context(), claims.UserID); err == nil && user.Pubkey != "" {
-			pubkey = user.Pubkey
-		} else if h.config.Auth.IsAdminPubkey(claims.UserID) {
-			pubkey = claims.UserID
-		} else {
+	pubkey, err := h.resolveSigningPubkey(r.Context(), claims.UserID)
+	if err == nil && pubkey == "" {
+		_, err = h.storage.GetUser(r.Context(), claims.UserID)
+		switch {
+		case err == nil:
+			pubkey, err = h.storage.DeriveUserPubkey(r.Context(), claims.UserID)
+		case !errors.Is(err, storage.ErrUserNotFound):
+			// storage could not answer: reported below
+		case h.config.Auth.IsAdminPubkey(claims.UserID):
+			pubkey, err = claims.UserID, nil
+		default:
 			signedOut() // no account behind the token
 			return
 		}
+	}
+	if err != nil {
+		slog.Error("session probe: identity pubkey", "user_id", claims.UserID, "error", err)
+		h.errorResponse(w, http.StatusInternalServerError, "failed to resolve identity")
+		return
 	}
 	h.jsonResponse(w, http.StatusOK, map[string]interface{}{"authenticated": true, "pubkey": pubkey})
 }

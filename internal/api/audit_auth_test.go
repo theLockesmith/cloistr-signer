@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/audit"
-	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/auth"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/signer"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
@@ -104,14 +103,14 @@ func TestAuditLogs_AdminSeesAll(t *testing.T) {
 	// The "admin:" username alone proves nothing (see admin_prefix_test.go).
 	const adminPK = "ad00000000000000000000000000000000000000000000000000000000000009"
 	h.config.Auth.AdminPubkeys = []string{adminPK}
-	tok, _, err := auth.GenerateJWT(h.authConfig, adminPK, "admin:"+adminPK[:8])
+	tok, _, err := sessionJWT(h, adminPK, "admin:"+adminPK[:8])
 	if err != nil {
 		t.Fatal(err)
 	}
 	if code, got := auditGet(t, h, "", tok); code != http.StatusOK || len(got) != 5 {
 		t.Fatalf("admin: %d %v, want 200 and all 5 events", code, got)
 	}
-	forged, _, _ := auth.GenerateJWT(h.authConfig, "admin-1", "admin:abcd1234")
+	forged, _, _ := sessionJWT(h, "admin-1", "admin:abcd1234")
 	if code, got := auditGet(t, h, "", forged); code != http.StatusOK || len(got) != 0 {
 		t.Fatalf("forged admin: username: %d %v, want only its own (no) events", code, got)
 	}

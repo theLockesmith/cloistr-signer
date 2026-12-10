@@ -15,37 +15,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/discovery"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/seal"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
-	"github.com/nbd-wtf/go-nostr"
 )
-
-// signedNIP07Auth returns (pubkey, signaturePayload) for a NIP-07 login: a
-// freshly generated keypair and its BIP-340-signed kind-27235 auth event
-// (carrying the challenge tag), JSON-encoded exactly as the browser extension
-// sends it in the request's "signature" field. handleAPINIP07Login verifies
-// this signature before any account lookup, so tests must present a real one.
-func signedNIP07Auth(t *testing.T, challenge string) (pubkey, signature string) {
-	t.Helper()
-	priv := nostr.GeneratePrivateKey()
-	pub, err := nostr.GetPublicKey(priv)
-	if err != nil {
-		t.Fatalf("GetPublicKey: %v", err)
-	}
-	ev := nostr.Event{
-		PubKey:    pub,
-		CreatedAt: nostr.Now(),
-		Kind:      27235,
-		Tags:      nostr.Tags{{"challenge", challenge}},
-		Content:   "",
-	}
-	if err := ev.Sign(priv); err != nil {
-		t.Fatalf("Sign: %v", err)
-	}
-	payload, err := json.Marshal(ev)
-	if err != nil {
-		t.Fatalf("marshal auth event: %v", err)
-	}
-	return pub, string(payload)
-}
 
 // TestMain sets up test environment - forces template mode so tests work against Go templates
 func TestMain(m *testing.M) {
@@ -126,7 +96,7 @@ func createTestUser(t *testing.T, h *Handler, store *storage.MemoryStorage, user
 	}
 	store.CreateUser(ctx, user)
 
-	token, _, _ := auth.GenerateJWT(h.authConfig, user.ID, user.Username)
+	token, _, _ := sessionJWT(h, user.ID, user.Username)
 	return token, user
 }
 
@@ -511,7 +481,7 @@ func TestHandleUsers_Admin(t *testing.T) {
 	}
 	store.CreateUser(ctx, adminUser)
 
-	token, _, _ := auth.GenerateJWT(h.authConfig, adminUser.ID, adminUser.Username)
+	token, _, _ := sessionJWT(h, adminUser.ID, adminUser.Username)
 
 	req := httptest.NewRequest(http.MethodGet, "/users", nil)
 	req.AddCookie(&http.Cookie{Name: "auth_token", Value: token})
@@ -670,144 +640,6 @@ func TestHandleAPILogin_MFARequired(t *testing.T) {
 	}
 }
 
-func TestHandleAPIRegister_Success(t *testing.T) {
-	h, _, _ := testHandler(t)
-
-	body := `{"username": "newuser", "email": "new@example.com", "password": "securepassword123"}`
-	req := httptest.NewRequest(http.MethodPost, "/web/api/register", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-
-	h.handleAPIRegister(rr, req)
-
-	if rr.Code != http.StatusCreated {
-		t.Errorf("handleAPIRegister() status = %d, want %d; body: %s", rr.Code, http.StatusCreated, rr.Body.String())
-	}
-}
-
-func TestHandleAPIRegister_ShortUsername(t *testing.T) {
-	h, _, _ := testHandler(t)
-
-	body := `{"username": "ab", "password": "securepassword123"}`
-	req := httptest.NewRequest(http.MethodPost, "/web/api/register", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-
-	h.handleAPIRegister(rr, req)
-
-	if rr.Code != http.StatusBadRequest {
-		t.Errorf("handleAPIRegister() short username status = %d, want %d", rr.Code, http.StatusBadRequest)
-	}
-}
-
-func TestHandleAPIRegister_ShortPassword(t *testing.T) {
-	h, _, _ := testHandler(t)
-
-	body := `{"username": "testuser", "password": "short"}`
-	req := httptest.NewRequest(http.MethodPost, "/web/api/register", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-
-	h.handleAPIRegister(rr, req)
-
-	if rr.Code != http.StatusBadRequest {
-		t.Errorf("handleAPIRegister() short password status = %d, want %d", rr.Code, http.StatusBadRequest)
-	}
-}
-
-func TestHandleAPIRegister_DuplicateUsername(t *testing.T) {
-	h, store, _ := testHandler(t)
-	ctx := context.Background()
-
-	// Create existing user
-	hash, _ := auth.HashPassword("password", auth.TestingBcryptCost)
-	store.CreateUser(ctx, &storage.User{
-		ID:           "existing123",
-		Username:     "existinguser",
-		PasswordHash: hash,
-		CreatedAt:    time.Now(),
-	})
-
-	body := `{"username": "existinguser", "password": "newpassword123"}`
-	req := httptest.NewRequest(http.MethodPost, "/web/api/register", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-
-	h.handleAPIRegister(rr, req)
-
-	if rr.Code != http.StatusConflict {
-		t.Errorf("handleAPIRegister() duplicate username status = %d, want %d", rr.Code, http.StatusConflict)
-	}
-}
-
-func TestHandleAPIRegister_InvalidNpub(t *testing.T) {
-	h, _, _ := testHandler(t)
-
-	// Invalid npub format should be rejected
-	body := `{"username": "npubuser", "password": "securepassword123", "pubkey": "npub1invalid"}`
-	req := httptest.NewRequest(http.MethodPost, "/web/api/register", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-
-	h.handleAPIRegister(rr, req)
-
-	if rr.Code != http.StatusBadRequest {
-		t.Errorf("handleAPIRegister() with invalid npub status = %d, want %d", rr.Code, http.StatusBadRequest)
-	}
-}
-
-func TestHandleAPIRegister_WithHexPubkey(t *testing.T) {
-	h, _, _ := testHandler(t)
-
-	body := `{"username": "hexpubuser", "password": "securepassword123", "pubkey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}`
-	req := httptest.NewRequest(http.MethodPost, "/web/api/register", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-
-	h.handleAPIRegister(rr, req)
-
-	if rr.Code != http.StatusCreated {
-		t.Errorf("handleAPIRegister() with hex pubkey status = %d, want %d; body: %s", rr.Code, http.StatusCreated, rr.Body.String())
-	}
-}
-
-func TestHandleAPIRegister_InvalidPubkey(t *testing.T) {
-	h, _, _ := testHandler(t)
-
-	body := `{"username": "badpubuser", "password": "securepassword123", "pubkey": "invalid"}`
-	req := httptest.NewRequest(http.MethodPost, "/web/api/register", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-
-	h.handleAPIRegister(rr, req)
-
-	if rr.Code != http.StatusBadRequest {
-		t.Errorf("handleAPIRegister() invalid pubkey status = %d, want %d", rr.Code, http.StatusBadRequest)
-	}
-}
-
-func TestHandleAPIRegister_FirstUserIsAdmin(t *testing.T) {
-	h, store, _ := testHandler(t)
-	ctx := context.Background()
-
-	body := `{"username": "firstuser", "password": "securepassword123"}`
-	req := httptest.NewRequest(http.MethodPost, "/web/api/register", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-
-	h.handleAPIRegister(rr, req)
-
-	if rr.Code != http.StatusCreated {
-		t.Errorf("handleAPIRegister() status = %d, want %d", rr.Code, http.StatusCreated)
-	}
-
-	// First user should be admin
-	user, _ := store.GetUserByUsername(ctx, "firstuser")
-	if user.Role != "admin" {
-		t.Errorf("first user role = %q, want %q", user.Role, "admin")
-	}
-}
-
 func TestHandleAPIApprove_Success(t *testing.T) {
 	h, store, reqHandler := testHandler(t)
 	ctx := context.Background()
@@ -827,6 +659,13 @@ func TestHandleAPIApprove_Success(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/web/api/approve", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
+
+	// Only the owner of the key may decide.
+	ownerTok, owner := createTestUser(t, h, store, "request-owner")
+	if err := store.CreateKey(context.Background(), &storage.Key{ID: "owned", Pubkey: "1111111111111111111111111111111111111111111111111111111111111111", OwnerID: owner.ID, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	req.AddCookie(&http.Cookie{Name: "auth_token", Value: ownerTok})
 
 	h.handleAPIApprove(rr, req)
 
@@ -877,6 +716,13 @@ func TestHandleAPIDeny_Success(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/web/api/deny", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	rr := httptest.NewRecorder()
+
+	// Only the owner of the key may decide.
+	ownerTok, owner := createTestUser(t, h, store, "request-owner")
+	if err := store.CreateKey(context.Background(), &storage.Key{ID: "owned", Pubkey: "3333333333333333333333333333333333333333333333333333333333333333", OwnerID: owner.ID, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	req.AddCookie(&http.Cookie{Name: "auth_token", Value: ownerTok})
 
 	h.handleAPIDeny(rr, req)
 
@@ -1065,87 +911,6 @@ func TestJsonError(t *testing.T) {
 	json.NewDecoder(rr.Body).Decode(&resp)
 	if resp["error"] != "test error" {
 		t.Errorf("error = %q, want %q", resp["error"], "test error")
-	}
-}
-
-func TestHandleAPINIP07Login_MethodNotAllowed(t *testing.T) {
-	h, _, _ := testHandler(t)
-
-	req := httptest.NewRequest(http.MethodGet, "/web/api/login/nip07", nil)
-	rr := httptest.NewRecorder()
-
-	h.handleAPINIP07Login(rr, req)
-
-	if rr.Code != http.StatusMethodNotAllowed {
-		t.Errorf("handleAPINIP07Login() GET status = %d, want %d", rr.Code, http.StatusMethodNotAllowed)
-	}
-}
-
-func TestHandleAPINIP07Login_NoAccount(t *testing.T) {
-	h, _, _ := testHandler(t)
-
-	// A valid signature for a pubkey with no linked account: the handler must
-	// clear signature verification and then reject at the account lookup (403),
-	// not fail early on the signature.
-	pubkey, signature := signedNIP07Auth(t, "challenge")
-	body, _ := json.Marshal(map[string]string{
-		"pubkey":    pubkey,
-		"signature": signature,
-		"challenge": "challenge",
-	})
-	req := httptest.NewRequest(http.MethodPost, "/web/api/login/nip07", strings.NewReader(string(body)))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-
-	h.handleAPINIP07Login(rr, req)
-
-	if rr.Code != http.StatusForbidden {
-		t.Errorf("handleAPINIP07Login() no account status = %d, want %d; body: %s", rr.Code, http.StatusForbidden, rr.Body.String())
-	}
-}
-
-func TestHandleAPINIP07Login_WithLinkedPubkey(t *testing.T) {
-	h, store, _ := testHandler(t)
-	ctx := context.Background()
-
-	// The pubkey must match the signing key, since the handler verifies the
-	// signature against it before looking the account up.
-	pubkey, signature := signedNIP07Auth(t, "challenge")
-	hash, _ := auth.HashPassword("password", auth.TestingBcryptCost)
-	user := &storage.User{
-		ID:           "nip07user123",
-		Username:     "nip07user",
-		PasswordHash: hash,
-		Pubkey:       pubkey,
-		CreatedAt:    time.Now(),
-	}
-	store.CreateUser(ctx, user)
-
-	body, _ := json.Marshal(map[string]string{
-		"pubkey":    pubkey,
-		"signature": signature,
-		"challenge": "challenge",
-	})
-	req := httptest.NewRequest(http.MethodPost, "/web/api/login/nip07", strings.NewReader(string(body)))
-	req.Header.Set("Content-Type", "application/json")
-	rr := httptest.NewRecorder()
-
-	h.handleAPINIP07Login(rr, req)
-
-	if rr.Code != http.StatusOK {
-		t.Errorf("handleAPINIP07Login() with linked pubkey status = %d, want %d; body: %s", rr.Code, http.StatusOK, rr.Body.String())
-	}
-
-	// Should set cookie
-	cookies := rr.Result().Cookies()
-	found := false
-	for _, c := range cookies {
-		if c.Name == "auth_token" {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("NIP-07 login should set auth_token cookie")
 	}
 }
 

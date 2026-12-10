@@ -97,11 +97,6 @@ type JWTClaims struct {
 	jwt.RegisteredClaims
 }
 
-// GenerateJWT generates a new JWT token for a user
-func GenerateJWT(cfg *Config, userID, username string) (string, time.Time, error) {
-	return GenerateJWTWithSession(cfg, userID, username, "")
-}
-
 // GenerateJWTWithSessionUntil is GenerateJWTWithSession with an explicit expiry
 // (stay signed in: the sign-in lifetime follows the user's choice, and sliding
 // sessions are re-issued with a later expiry on use).
