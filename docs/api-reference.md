@@ -602,14 +602,14 @@ Connect to an app using a nostrconnect:// URI.
 NIP-05 identifier verification.
 
 **Query Parameters:**
-- `name` - The name to look up (optional, returns all if omitted)
+- `name` - The name to look up. Without it, or when keys of different accounts share
+  the name, the answer is empty.
 
 **Response:**
 ```json
 {
   "names": {
-    "alice": "pubkey123...",
-    "bob": "pubkey456..."
+    "alice": "pubkey123..."
   }
 }
 ```
