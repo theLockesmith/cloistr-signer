@@ -147,7 +147,7 @@ cd ~/Atlas && K8S_AUTH_KUBECONFIG=~/.kube/config ansible-playbook \
 |---------|----------|
 | PostgreSQL | postgres-rw.db.coldforge.xyz:5432 |
 | Relay | wss://relay.coldforge.xyz |
-| Discovery | https://discovery.cloistr.xyz |
+| Discovery | https://discover.cloistr.xyz |
 
 ---
 
