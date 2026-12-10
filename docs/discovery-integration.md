@@ -36,7 +36,7 @@ This design adds optional discovery service integration to improve NIP-46 relay 
 
 ```bash
 # Discovery service URL (optional - disabled if empty)
-DISCOVERY_URL=https://discovery.cloistr.xyz
+DISCOVERY_URL=https://discover.cloistr.xyz
 
 # Discovery timeout in seconds (default: 5)
 DISCOVERY_TIMEOUT=5

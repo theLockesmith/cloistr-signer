@@ -505,6 +505,7 @@ func TestRemoteSigner_HandleSignRequest_EdgeCases(t *testing.T) {
 		store.CreateFrostKey(nil, result.FrostKey)
 		for _, share := range result.Shares {
 			store.CreateFrostShare(nil, share)
+			recordHolder(t, store, share.FrostKeyID, senderPubkey)
 		}
 
 		payload := &SignRequestPayload{
@@ -529,6 +530,7 @@ func TestRemoteSigner_HandleSignRequest_EdgeCases(t *testing.T) {
 		store.CreateFrostKey(nil, result.FrostKey)
 		for _, share := range result.Shares {
 			store.CreateFrostShare(nil, share)
+			recordHolder(t, store, share.FrostKeyID, senderPubkey)
 		}
 
 		// Create valid message
@@ -557,6 +559,7 @@ func TestRemoteSigner_HandleSignRequest_EdgeCases(t *testing.T) {
 		store.CreateFrostKey(nil, result.FrostKey)
 		for _, share := range result.Shares {
 			store.CreateFrostShare(nil, share)
+			recordHolder(t, store, share.FrostKeyID, senderPubkey)
 		}
 
 		// Create valid message
@@ -596,6 +599,7 @@ func TestRemoteSigner_HandleSignRequest_EdgeCases(t *testing.T) {
 			IsLocal:        true,
 		}
 		store.CreateFrostShare(nil, share)
+		recordHolder(t, store, share.FrostKeyID, senderPubkey)
 
 		message := make([]byte, 32)
 		messageHex := hex.EncodeToString(message)
@@ -680,6 +684,7 @@ func TestRemoteSigner_HandleSignRequest_EdgeCases(t *testing.T) {
 			IsLocal:        true,
 		}
 		store.CreateFrostShare(nil, invalidShare)
+		recordHolder(t, store, invalidShare.FrostKeyID, senderPubkey)
 
 		message := make([]byte, 32)
 		messageHex := hex.EncodeToString(message)
@@ -739,6 +744,7 @@ func TestRemoteSigner_HandleSignRequest_EdgeCases(t *testing.T) {
 			IsLocal:        true,
 		}
 		store.CreateFrostShare(nil, validShare)
+		recordHolder(t, store, validShare.FrostKeyID, senderPubkey)
 
 		message := make([]byte, 32)
 		messageHex := hex.EncodeToString(message)
@@ -1307,6 +1313,14 @@ func findSubstring(s, substr string) bool {
 	return false
 }
 
+// recordHolder records pubkey as the remote holder of the key's share 2.
+func recordHolder(t *testing.T, store FrostStorage, keyID, pubkey string) {
+	t.Helper()
+	if err := store.CreateFrostShare(context.Background(), &FrostShare{ID: "held-" + keyID, FrostKeyID: keyID, ShareIndex: 2, HolderPubkey: pubkey, CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRemoteSigner_HandleSignRequest_SuccessPath(t *testing.T) {
 	store := newTestStorage()
 	encryptor := &testEncryptor{}
@@ -1336,6 +1350,7 @@ func TestRemoteSigner_HandleSignRequest_SuccessPath(t *testing.T) {
 	share := result.Shares[0]
 	share.IsLocal = true
 	store.CreateFrostShare(nil, share)
+	recordHolder(t, store, share.FrostKeyID, senderPubkey)
 
 	// Create a signer from another share to generate valid commitments
 	group := DefaultCiphersuite.Group()
@@ -1387,6 +1402,15 @@ func TestRemoteSigner_HandleSignRequest_SuccessPath(t *testing.T) {
 		Commitments: commitmentsHex,
 	}
 	payloadBytes, _ := json.Marshal(payload)
+
+	// Anyone but a recorded holder gets no answer.
+	stranger, _ := nostr.GetPublicKey(nostr.GeneratePrivateKey())
+	for name, sender := range map[string]string{"stranger": stranger, "nobody": "", "this signer": rs.pubkey} {
+		rs.handleSignRequest(sender, payloadBytes)
+		if n := len(mockClient.sentMessages); n != 0 {
+			t.Fatalf("%s was sent %d messages, want none", name, n)
+		}
+	}
 
 	// Call handleSignRequest
 	rs.handleSignRequest(senderPubkey, payloadBytes)
@@ -1444,6 +1468,7 @@ func TestRemoteSigner_HandleSignRequest_SendCommitmentError(t *testing.T) {
 	share := result.Shares[0]
 	share.IsLocal = true
 	store.CreateFrostShare(nil, share)
+	recordHolder(t, store, share.FrostKeyID, senderPubkey)
 
 	// Create valid commitments
 	group := DefaultCiphersuite.Group()
@@ -1506,6 +1531,7 @@ func TestRemoteSigner_HandleSignRequest_NoEncryptor(t *testing.T) {
 	share := result.Shares[0]
 	share.IsLocal = true
 	store.CreateFrostShare(nil, share)
+	recordHolder(t, store, share.FrostKeyID, senderPubkey)
 
 	// Create valid commitments
 	group := DefaultCiphersuite.Group()

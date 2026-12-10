@@ -375,6 +375,11 @@ func (r *RemoteSigner) handleSignRequest(senderPubkey string, payload json.RawMe
 		return
 	}
 
+	if !r.holdsShare(ctx, req.FrostKeyID, senderPubkey) {
+		slog.Warn("sign request refused: sender is not a recorded share holder", "key_id", req.FrostKeyID, "sender", senderPubkey)
+		return
+	}
+
 	message, err := hex.DecodeString(req.Message)
 	if err != nil {
 		return
@@ -486,6 +491,25 @@ func (r *RemoteSigner) handleSignRequest(senderPubkey string, payload json.RawMe
 	}
 
 	slog.Info("sent signature share", "session_id", req.SessionID)
+}
+
+// holdsShare reports whether pubkey is recorded as the remote holder of one of
+// the key's shares. Only those may ask this signer to sign with its own share.
+// If storage cannot say, the answer is no.
+func (r *RemoteSigner) holdsShare(ctx context.Context, frostKeyID, pubkey string) bool {
+	if pubkey == "" {
+		return false
+	}
+	shares, err := r.storage.ListFrostShares(ctx, frostKeyID)
+	if err != nil {
+		return false
+	}
+	for _, share := range shares {
+		if !share.IsLocal && share.HolderPubkey == pubkey {
+			return true
+		}
+	}
+	return false
 }
 
 // handleSignCommitment processes an incoming commitment from a remote participant

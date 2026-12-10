@@ -82,7 +82,9 @@ func (d *DistributedDKG) StartDMListener(ctx context.Context) error {
 func (d *DistributedDKG) handleDM(senderPubkey string, message *nostr.DMMessage) {
 	switch message.Type {
 	case MsgTypeDKGInit:
-		d.handleDKGInit(senderPubkey, message.Payload)
+		// Anyone can send an invitation, so none is accepted: this signer takes part
+		// only in key generation it started (InitiateSession), which needs none.
+		slog.Debug("ignored DKG invitation", "from", senderPubkey)
 	case MsgTypeDKGAccept:
 		d.handleDKGAccept(senderPubkey, message.Payload)
 	case MsgTypeDKGCommit:
@@ -185,125 +187,6 @@ func (d *DistributedDKG) InitiateSession(ctx context.Context, participants []str
 
 	slog.Info("initiated DKG session", "session_id", sessionID, "participants", len(participants), "threshold", threshold)
 	return session, nil
-}
-
-// handleDKGInit processes a DKG initialization request
-func (d *DistributedDKG) handleDKGInit(senderPubkey string, payload json.RawMessage) {
-	var init DKGInitPayload
-	if err := json.Unmarshal(payload, &init); err != nil {
-		slog.Warn("failed to unmarshal DKG init", "error", err)
-		return
-	}
-
-	// Check if invitation has expired
-	if time.Now().Unix() > init.ExpiresAt {
-		slog.Info("DKG invitation expired", "session_id", init.SessionID)
-		return
-	}
-
-	// Find our index
-	myIndex := -1
-	for i, p := range init.Participants {
-		if p == d.pubkey {
-			myIndex = i + 1
-			break
-		}
-	}
-	if myIndex == -1 {
-		slog.Debug("not a participant in DKG session", "session_id", init.SessionID)
-		return
-	}
-
-	// Verify sender is the first participant (initiator)
-	if len(init.Participants) == 0 || senderPubkey != init.Participants[0] {
-		// Allow any participant to forward the init
-		found := false
-		for _, p := range init.Participants {
-			if p == senderPubkey {
-				found = true
-				break
-			}
-		}
-		if !found {
-			slog.Warn("DKG init from non-participant", "from", senderPubkey)
-			return
-		}
-	}
-
-	// Check if we already have this session
-	d.mu.Lock()
-	if _, exists := d.sessions[init.SessionID]; exists {
-		d.mu.Unlock()
-		return
-	}
-
-	// Create session state
-	session := &DKGSession{
-		ID:           init.SessionID,
-		Initiator:    init.Participants[0],
-		Participants: init.Participants,
-		Threshold:    init.Threshold,
-		TotalShares:  init.TotalShares,
-		Status:       DKGStatusPending,
-		StartedAt:    time.Now(),
-		Round:        0,
-	}
-
-	state := &localDKGState{
-		Session:         session,
-		MyIndex:         myIndex,
-		ReceivedCommits: make(map[int][]*ecc.Element),
-		ReceivedShares:  make(map[int]*ecc.Scalar),
-		Accepted:        make(map[string]bool),
-		Verified:        make(map[int]bool),
-	}
-
-	d.sessions[init.SessionID] = state
-	d.mu.Unlock()
-
-	slog.Info("received DKG invitation", "session_id", init.SessionID, "my_index", myIndex, "threshold", init.Threshold)
-
-	// Auto-accept for now (in production, might want user confirmation)
-	d.acceptSession(context.Background(), init.SessionID)
-}
-
-// acceptSession accepts participation in a DKG session
-func (d *DistributedDKG) acceptSession(ctx context.Context, sessionID string) error {
-	d.mu.RLock()
-	state, exists := d.sessions[sessionID]
-	d.mu.RUnlock()
-
-	if !exists {
-		return fmt.Errorf("session not found: %s", sessionID)
-	}
-
-	acceptPayload := &DKGAcceptPayload{
-		SessionID: sessionID,
-		Index:     state.MyIndex,
-	}
-
-	payloadBytes, err := json.Marshal(acceptPayload)
-	if err != nil {
-		return err
-	}
-
-	msg := &nostr.DMMessage{
-		Type:    MsgTypeDKGAccept,
-		Payload: payloadBytes,
-	}
-
-	// Send accept to initiator
-	initiator := state.Session.Initiator
-	if err := d.nostrClient.SendEphemeralDM(ctx, d.privateKey, initiator, msg); err != nil {
-		return fmt.Errorf("failed to send accept: %w", err)
-	}
-
-	state.mu.Lock()
-	state.Accepted[d.pubkey] = true
-	state.mu.Unlock()
-
-	slog.Info("accepted DKG session", "session_id", sessionID)
-	return nil
 }
 
 // handleDKGAccept processes a DKG accept message
@@ -700,14 +583,9 @@ func (d *DistributedDKG) finalizeDKG(ctx context.Context, sessionID string, mySh
 	allPublicKeys := make([]*ecc.Element, state.Session.TotalShares)
 	for i := 1; i <= state.Session.TotalShares; i++ {
 		pubKey := group.NewElement().Identity()
-		for j, commit := range state.ReceivedCommits {
-			// Compute the contribution from participant j to participant i's public key
-			contribution := computePublicShareContribution(i, commit, group)
-			if j == 1 { // First participant's contribution
-				pubKey = contribution
-			} else {
-				pubKey = pubKey.Add(contribution)
-			}
+		for _, commit := range state.ReceivedCommits {
+			// Add each participant's contribution to participant i's public key
+			pubKey = pubKey.Add(computePublicShareContribution(i, commit, group))
 		}
 		allPublicKeys[i-1] = pubKey
 	}
