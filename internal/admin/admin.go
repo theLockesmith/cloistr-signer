@@ -198,7 +198,7 @@ func (h *Handler) handleEvent(event *nostr.Event) {
 
 	slog.Info("received admin command",
 		"from", shorten.ID(event.PubKey),
-		"command", truncate(decrypted, 50),
+		"command", commandName(decrypted),
 	)
 
 	// Process command
@@ -207,6 +207,21 @@ func (h *Handler) handleEvent(event *nostr.Event) {
 
 	// Send response
 	h.sendDM(ctx, signerPubkey, privateKey, event.PubKey, response)
+}
+
+// commandName returns the name of the command in a message, for the log. Anything
+// that is not a known name is "unknown", so nothing else that was typed is logged.
+func commandName(message string) string {
+	fields := strings.Fields(message)
+	if len(fields) == 0 {
+		return "help"
+	}
+	switch cmd := strings.ToLower(fields[0]); cmd {
+	case "help", "?", "status", "get_keys", "keys", "list_keys", "get_key", "create_key", "delete_key",
+		"list_pending", "pending", "approve", "deny", "list_users", "users", "list_policies", "policies":
+		return cmd
+	}
+	return "unknown"
 }
 
 // processCommand parses and executes an admin command
@@ -705,13 +720,6 @@ func (h *Handler) isAdmin(pubkey string) bool {
 	return false
 }
 
-// truncate truncates a string to maxLen characters
-func truncate(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen] + "..."
-}
 
 // AdminResponse is returned when processing commands via HTTP
 type AdminResponse struct {

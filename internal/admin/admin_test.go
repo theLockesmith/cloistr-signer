@@ -573,27 +573,6 @@ func TestHandler_GetAdminStats(t *testing.T) {
 	}
 }
 
-func TestTruncate(t *testing.T) {
-	tests := []struct {
-		input  string
-		maxLen int
-		want   string
-	}{
-		{"hello", 10, "hello"},
-		{"hello world", 5, "hello..."},
-		{"abc", 3, "abc"},
-		{"", 5, ""},
-		{"test", 4, "test"},
-	}
-
-	for _, tt := range tests {
-		got := truncate(tt.input, tt.maxLen)
-		if got != tt.want {
-			t.Errorf("truncate(%q, %d) = %q, want %q", tt.input, tt.maxLen, got, tt.want)
-		}
-	}
-}
-
 func TestAdminResponse(t *testing.T) {
 	resp := AdminResponse{
 		Success: true,
