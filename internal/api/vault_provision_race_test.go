@@ -32,6 +32,10 @@ type statefulVault struct {
 	// beforeTransitCreate, if set, runs (unlocked) before a transit key is
 	// created: the first write ProvisionUser makes.
 	beforeTransitCreate func()
+	// lostUserpassDeletes: that many userpass DELETEs remove the login but
+	// answer 500, as when the reply is lost to a timeout (production
+	// 2026-12-11: the DELETE landed, the signer saw only the timeout).
+	lostUserpassDeletes int
 }
 
 func (v *statefulVault) set(obj string, on bool) {
@@ -43,6 +47,16 @@ func (v *statefulVault) set(obj string, on bool) {
 	} else {
 		delete(v.objs, obj)
 	}
+}
+
+func (v *statefulVault) takeLostDelete() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.lostUserpassDeletes > 0 {
+		v.lostUserpassDeletes--
+		return true
+	}
+	return false
 }
 
 func (v *statefulVault) has(obj string) bool {
@@ -78,6 +92,10 @@ func (v *statefulVault) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 	case strings.HasPrefix(p, "auth/userpass/users/"):
 		v.set("userpass/"+strings.TrimPrefix(p, "auth/userpass/users/"), r.Method != http.MethodDelete)
+		if r.Method == http.MethodDelete && v.takeLostDelete() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	case strings.HasPrefix(p, "sys/policies/acl/"):
 		v.set("policy/"+strings.TrimPrefix(p, "sys/policies/acl/"), r.Method != http.MethodDelete)
@@ -280,5 +298,55 @@ func TestRetainedSweep_RetriesLoginAndPolicy(t *testing.T) {
 	}
 	if pending, _ := h.storage.ListRetainedDeletions(ctx); len(pending) != 0 {
 		t.Errorf("retained deletions still pending: %v", pending)
+	}
+}
+
+// Production 2026-12-11: the deletion's login DELETE landed in Vault but the
+// signer saw a failure; a sign-in then found no login and re-provisioned it
+// while the account row still existed. The deletion now carries on past that
+// failure, and whatever the sign-in provisioned is gone once it finishes.
+func TestVaultProvision_LostLoginDeleteThenSignInMidDeleteLeavesNothing(t *testing.T) {
+	h, hs, fv := provisionRaceFixture(t)
+	fv.lostUserpassDeletes = 2 // step 2's DELETE and the client's retry, if any
+
+	reached, release := make(chan struct{}), make(chan struct{})
+	hs.beforeDeleteUser = func() { close(reached); <-release }
+	delErr := make(chan error, 1)
+	go func() {
+		_, err := h.deleteAccount(context.Background(), testUserIDSess)
+		delErr <- err
+	}()
+	select {
+	case <-reached:
+	case <-time.After(10 * time.Second):
+		t.Fatal("deletion stopped at the failed login delete instead of reaching the account row")
+	}
+	fv.mu.Lock()
+	fv.lostUserpassDeletes = 0
+	fv.mu.Unlock()
+	h.populateVaultTokenAsync(raceSession, testUserIDSess, "ssotest", "pw-12345678")
+	if !fv.has("userpass/" + testUserIDSess) {
+		t.Fatal("test setup: the sign-in did not re-provision while the row still existed")
+	}
+	close(release)
+	if err := <-delErr; err != nil {
+		t.Fatalf("deleteAccount: %v", err)
+	}
+	if left := fv.left(); len(left) != 0 {
+		t.Fatalf("Vault objects left for a deleted account: %v", left)
+	}
+	if pending, _ := h.storage.ListRetainedDeletions(context.Background()); len(pending) != 0 {
+		t.Errorf("retained deletions pending after a clean finish: %+v", pending)
+	}
+
+	// A sign-in after the row is gone provisions nothing.
+	fv.mu.Lock()
+	fv.creates = 0
+	fv.mu.Unlock()
+	h.populateVaultTokenAsync(raceSession, testUserIDSess, "ssotest", "pw-12345678")
+	fv.mu.Lock()
+	defer fv.mu.Unlock()
+	if fv.creates != 0 || len(fv.objs) != 0 {
+		t.Errorf("sign-in after deletion created %d Vault objects: %v", fv.creates, fv.objs)
 	}
 }

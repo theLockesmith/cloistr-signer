@@ -221,45 +221,58 @@ func TestDeleteAccount_GrantRevokeFailureAbortsBeforeVaultAndDB(t *testing.T) {
 
 // Step 2 failing: the Vault credential may still exist, so the DB row must
 // survive too (it is how a retry finds the account again).
-func TestDeleteAccount_VaultUserpassFailureAbortsBeforeDB(t *testing.T) {
-	h, _, fv, key := deletionFixture(t)
-	fv.fail["userpass"] = errors.New("vault 503")
-
-	if _, err := h.deleteAccount(context.Background(), testUserIDSess); err == nil {
-		t.Fatal("expected an error when the Vault login cannot be deleted")
-	}
-	if _, err := h.storage.GetUser(context.Background(), testUserIDSess); err != nil {
-		t.Errorf("user deleted despite Vault failure: %v", err)
-	}
-	for _, c := range fv.calls {
-		if c != "userpass:"+testUserIDSess {
-			t.Errorf("continued past the failed userpass step: %v", fv.calls)
-		}
-	}
-
-	delete(fv.fail, "userpass")
-	if _, err := h.deleteAccount(context.Background(), testUserIDSess); err != nil {
-		t.Fatalf("retry: %v", err)
-	}
-	assertAccountGone(t, h, key)
+// Production 2026-12-11: under a slow Vault the login deletion timed out, the
+// deletion aborted after step 1, and the account stayed half-deleted (grants,
+// consents and sessions gone, still able to sign in) until the caller retried.
+// A login or policy that cannot be deleted now no longer stops the deletion:
+// the account row and key go, the object is retained, and the sweep finishes it.
+func TestDeleteAccount_VaultUserpassFailureStillDeletesAccount(t *testing.T) {
+	assertVaultStepFailureStillDeletes(t, "userpass", "auth/userpass/users/"+testUserIDSess)
 }
 
-func TestDeleteAccount_VaultPolicyFailureAbortsBeforeDB(t *testing.T) {
+func TestDeleteAccount_VaultPolicyFailureStillDeletesAccount(t *testing.T) {
+	assertVaultStepFailureStillDeletes(t, "policy", "sys/policies/acl/cloistr-user-"+testUserIDSess)
+}
+
+func assertVaultStepFailureStillDeletes(t *testing.T, step, wantObj string) {
+	t.Helper()
 	h, _, fv, key := deletionFixture(t)
-	fv.fail["policy"] = errors.New("vault 503")
+	fv.fail[step] = errors.New("vault 503")
+	ctx := context.Background()
 
-	if _, err := h.deleteAccount(context.Background(), testUserIDSess); err == nil {
-		t.Fatal("expected an error when the Vault policy cannot be deleted")
-	}
-	if _, err := h.storage.GetUser(context.Background(), testUserIDSess); err != nil {
-		t.Errorf("user deleted despite Vault policy failure: %v", err)
-	}
-
-	delete(fv.fail, "policy")
-	if _, err := h.deleteAccount(context.Background(), testUserIDSess); err != nil {
-		t.Fatalf("retry: %v", err)
+	res, err := h.deleteAccount(ctx, testUserIDSess)
+	if err != nil {
+		t.Fatalf("deleteAccount: %v (a Vault %s failure must not stop the deletion)", err, step)
 	}
 	assertAccountGone(t, h, key)
+	assertCannotSignIn(t, h)
+	if len(res.Retained) != 1 || res.Retained[0] != wantObj {
+		t.Fatalf("retained = %v, want [%s]", res.Retained, wantObj)
+	}
+	if pending, _ := h.storage.ListRetainedDeletions(ctx); len(pending) != 1 || pending[0].Object != wantObj {
+		t.Fatalf("retained record = %+v, want %s", pending, wantObj)
+	}
+
+	delete(fv.fail, step)
+	if n := h.sweepRetainedDeletions(ctx); n != 1 {
+		t.Errorf("sweep cleared %d, want 1", n)
+	}
+	if pending, _ := h.storage.ListRetainedDeletions(ctx); len(pending) != 0 {
+		t.Errorf("record not cleared after a successful sweep: %+v", pending)
+	}
+}
+
+// assertCannotSignIn: the deleted account's username and password are refused.
+func assertCannotSignIn(t *testing.T, h *Handler) {
+	t.Helper()
+	b, _ := json.Marshal(map[string]string{"username": "ssotest", "password": delPassword})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/users/login", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	h.handleUserLogin(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Errorf("sign-in after deletion: status %d, want 401; body %s", rr.Code, rr.Body.String())
+	}
 }
 
 // Step 3 failing: credentials are already gone; the error is reported and a
@@ -462,30 +475,38 @@ func TestSelfDelete_SlowerThanServerWriteTimeoutStillAnswers(t *testing.T) {
 	assertAccountGone(t, h, key)
 }
 
-// A Vault that never answers must not hold the request open until the server
-// drops it: the deletion gives up inside its budget and says so, and the
-// account is left whole for a retry.
-func TestSelfDelete_HungVaultGetsRetryReplyNotDroppedConnection(t *testing.T) {
-	h, _, fv, _ := deletionFixture(t)
+// A Vault that never answers (production 2026-12-11: the login DELETE timed
+// out twice) must neither hold the request open until the server drops it nor
+// leave the account half-deleted: each Vault call gives up on its own, the
+// account is deleted, and the login is retained for the sweep.
+func TestSelfDelete_HungVaultLoginStillDeletesAccount(t *testing.T) {
+	h, _, fv, key := deletionFixture(t)
 	fv.slow["userpass"] = time.Minute
-	oldTimeout, oldMargin := accountDeleteTimeout, accountDeleteWriteMargin
-	accountDeleteTimeout, accountDeleteWriteMargin = 300*time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { accountDeleteTimeout, accountDeleteWriteMargin = oldTimeout, oldMargin })
+	old := accountDeleteVaultCallTimeout
+	accountDeleteVaultCallTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { accountDeleteVaultCallTimeout = old })
 
 	start := time.Now()
 	resp, body, err := selfDeleteOverHTTP(t, h, 100*time.Millisecond)
 	if err != nil {
 		t.Fatalf("no reply when Vault hangs: %v", err)
 	}
-	if resp.StatusCode != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want 500; body %s", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200; body %s", resp.StatusCode, body)
 	}
 	if took := time.Since(start); took > 5*time.Second {
-		t.Errorf("reply took %v; the deletion budget was not applied", took)
+		t.Errorf("reply took %v; the per-call Vault limit was not applied", took)
 	}
-	if _, err := h.storage.GetUser(context.Background(), testUserIDSess); err != nil {
-		t.Errorf("account must survive an aborted deletion for a retry: %v", err)
+	var got struct {
+		Deleted  bool     `json:"deleted"`
+		Retained []string `json:"retained"`
 	}
+	_ = json.Unmarshal(body, &got)
+	if !got.Deleted || len(got.Retained) != 1 || got.Retained[0] != "auth/userpass/users/"+testUserIDSess {
+		t.Errorf("response = %s, want deleted with the login retained", body)
+	}
+	assertAccountGone(t, h, key)
+	assertCannotSignIn(t, h)
 }
 
 // --- admin endpoint ---
