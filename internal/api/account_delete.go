@@ -23,12 +23,15 @@ import (
 //  1. revoke sessions and grants, evict keys from this replica's memory;
 //  2. delete the Vault login (userpass) and ACL policy;
 //  3. delete the account row (keys, consents etc. cascade);
-//  4. delete the Vault transit key that decrypts the user's key ciphertext.
+//  4. delete the Vault login, policy and transit key (the key that decrypts
+//     the user's key ciphertext); login and policy again, see step 2.
 //
-// Steps 1-3 abort on failure and return an error; every step is idempotent, so
-// the caller simply retries. Step 4 failing (today: the signer's Vault policy
-// may not delete transit keys) does not fail the deletion: the key is recorded
-// as retained by user ID and the sweep finishes it later.
+// Steps 1 and 3 abort on failure and return an error; every step is
+// idempotent, so the caller simply retries. Vault failures do not fail the
+// deletion: step 2 failing only logs (a slow Vault must not leave an account
+// half-deleted and still able to sign in), and whatever step 4 cannot delete
+// is recorded as retained by user ID for the sweep to finish later. Each Vault
+// call is bounded by accountDeleteVaultCallTimeout.
 //
 // Another replica may hold the user's key in memory: the delete path asks it
 // to drop the key (sealed pod-to-pod request, best effort), and a replica that
@@ -50,18 +53,41 @@ type accountVault interface {
 var (
 	accountDeleteTimeout     = 90 * time.Second // the deletion's whole budget
 	accountDeleteWriteMargin = 10 * time.Second // time left after it to write the reply
+
+	// Each Vault call of a deletion gets at most this long. A deletion makes
+	// up to five (login and policy, then login, policy and transit key again
+	// after the row), so a Vault that never answers still leaves time inside
+	// accountDeleteTimeout for the database steps and the reply. The Vault
+	// client's own limit, one retry included, is about 24 s.
+	accountDeleteVaultCallTimeout = 15 * time.Second
+
+	// recordRetainedTimeout bounds recording a retained deletion. It runs on a
+	// context detached from the deletion's, which may be what expired.
+	recordRetainedTimeout = 5 * time.Second
 )
 
-// boundAccountDelete gives a deletion request its write deadline and returns
-// the context the deletion runs under. If the deadline cannot be set (a
-// ResponseWriter wrapper without Unwrap), it logs and carries on: the request
-// then falls back to the server's WriteTimeout, as before.
-func boundAccountDelete(w http.ResponseWriter, r *http.Request) (context.Context, context.CancelFunc) {
-	deadline := time.Now().Add(accountDeleteTimeout + accountDeleteWriteMargin)
-	if err := http.NewResponseController(w).SetWriteDeadline(deadline); err != nil {
-		slog.Warn("account deletion: cannot extend the write deadline", "error", err)
+// extendWriteDeadline gives a slow request its own write deadline, past the
+// server's WriteTimeout. If the deadline cannot be set (a ResponseWriter
+// wrapper without Unwrap), it logs and carries on: the request then falls back
+// to the server's WriteTimeout, as before.
+func extendWriteDeadline(w http.ResponseWriter, d time.Duration, what string) {
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(d)); err != nil {
+		slog.Warn(what+": cannot extend the write deadline", "error", err)
 	}
+}
+
+// boundAccountDelete gives a deletion request its write deadline and returns
+// the context the deletion runs under.
+func boundAccountDelete(w http.ResponseWriter, r *http.Request) (context.Context, context.CancelFunc) {
+	extendWriteDeadline(w, accountDeleteTimeout+accountDeleteWriteMargin, "account deletion")
 	return context.WithTimeout(r.Context(), accountDeleteTimeout)
+}
+
+// vaultCall runs one Vault deletion within accountDeleteVaultCallTimeout.
+func vaultCall(ctx context.Context, del func(context.Context) error) error {
+	cctx, cancel := context.WithTimeout(ctx, accountDeleteVaultCallTimeout)
+	defer cancel()
+	return del(cctx)
 }
 
 // retainedSweepEvery is how often the server retries retained deletions.
@@ -121,13 +147,22 @@ func (h *Handler) deleteAccount(ctx context.Context, userID string) (accountDele
 		}
 	}
 
-	// 2. Vault login and policy.
+	// 2. Vault login and policy, before the row, so no new Vault login can be
+	// made for the account from here on. A failure does not stop the deletion
+	// (production 2026-12-11: a slow Vault left an account half-deleted, still
+	// able to sign in, until the caller retried): step 4 tries again after the
+	// row is gone and retains whatever still fails for the sweep. A sign-in
+	// that provisions a login meanwhile is undone the same way: before the row
+	// goes by step 4, after it by the sign-in's own re-check
+	// (populateVaultTokenAsync).
 	if h.accountVault != nil {
-		if err := h.accountVault.DeleteUserpassAccount(ctx, userID); err != nil {
-			return res, fmt.Errorf("delete vault login: %w", err)
-		}
-		if err := h.accountVault.DeletePolicy(ctx, vault.UserPolicyName(userID)); err != nil {
-			return res, fmt.Errorf("delete vault policy: %w", err)
+		for _, o := range h.userVaultObjects(userID) {
+			if o.path == transitObject(userID) {
+				continue // the transit key goes in step 4, after the row
+			}
+			if err := vaultCall(ctx, o.del); err != nil {
+				slog.Warn("account deletion: vault object not deleted yet; retried after the account row", "user_id", userID, "object", o.path, "error", err)
+			}
 		}
 	}
 
@@ -179,11 +214,13 @@ func (h *Handler) deleteUserVaultObjects(ctx context.Context, userID string) (re
 		return nil
 	}
 	for _, o := range h.userVaultObjects(userID) {
-		if err := o.del(ctx); err != nil {
+		if err := vaultCall(ctx, o.del); err != nil {
 			slog.Warn("account deleted; vault object retained for retry", "user_id", userID, "object", o.path, "error", err)
-			if rerr := h.storage.RecordRetainedDeletion(ctx, userID, o.path, err.Error()); rerr != nil {
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordRetainedTimeout)
+			if rerr := h.storage.RecordRetainedDeletion(rctx, userID, o.path, err.Error()); rerr != nil {
 				slog.Error("failed to record retained deletion", "user_id", userID, "object", o.path, "error", rerr)
 			}
+			cancel()
 			retained = append(retained, o.path)
 			continue
 		}
@@ -195,12 +232,52 @@ func (h *Handler) deleteUserVaultObjects(ctx context.Context, userID string) (re
 // accountGone reports whether the account is certainly deleted. A storage
 // error is not "gone": the caller then proceeds as before.
 func (h *Handler) accountGone(ctx context.Context, userID string) bool {
-	_, err := h.storage.GetUser(ctx, userID)
-	return errors.Is(err, storage.ErrUserNotFound)
+	return h.accountState(ctx, userID) == accountDeleted
 }
 
-// sweepRetainedDeletions retries every retained deletion and returns how many
-// it cleared.
+type accountExistence int
+
+const (
+	accountExists accountExistence = iota
+	accountDeleted
+	accountUnknown // the lookup failed: it may exist or not
+)
+
+// accountState says whether the account exists, is certainly gone, or could
+// not be looked up.
+func (h *Handler) accountState(ctx context.Context, userID string) accountExistence {
+	_, err := h.storage.GetUser(ctx, userID)
+	switch {
+	case err == nil:
+		return accountExists
+	case errors.Is(err, storage.ErrUserNotFound):
+		return accountDeleted
+	default:
+		return accountUnknown
+	}
+}
+
+// retainUserVaultObjects records all of an account's Vault objects for the
+// sweep, which deletes them only once the account is certainly gone and drops
+// the records while it exists. Used where objects may exist, or may yet be
+// written, for an account that may be gone: so it is safe for a live account.
+func (h *Handler) retainUserVaultObjects(ctx context.Context, userID, reason string) {
+	if h.accountVault == nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordRetainedTimeout)
+	defer cancel()
+	for _, o := range h.userVaultObjects(userID) {
+		if err := h.storage.RecordRetainedDeletion(rctx, userID, o.path, reason); err != nil {
+			slog.Error("failed to record retained deletion", "user_id", userID, "object", o.path, "error", err)
+		}
+	}
+}
+
+// sweepRetainedDeletions retries every retained deletion of an account that is
+// certainly gone and returns how many it cleared. Records of an account that
+// exists are dropped without deleting anything; records whose account cannot
+// be looked up are kept for the next sweep.
 func (h *Handler) sweepRetainedDeletions(ctx context.Context) int {
 	if h.accountVault == nil {
 		return 0
@@ -211,7 +288,26 @@ func (h *Handler) sweepRetainedDeletions(ctx context.Context) int {
 		return 0
 	}
 	cleared := 0
+	state := map[string]accountExistence{}
 	for _, r := range pending {
+		st, seen := state[r.UserID]
+		if !seen {
+			st = h.accountState(ctx, r.UserID)
+			state[r.UserID] = st
+		}
+		switch st {
+		case accountUnknown:
+			continue // keep the record; try again next sweep
+		case accountExists:
+			// Recorded by a sign-in's failed or uncertain provisioning for an
+			// account that turned out to live on. Its objects are its own (the
+			// transit key decrypts its stored keys): never delete them. An
+			// account deleted later is handled by its own deletion.
+			if err := h.storage.ClearRetainedDeletion(ctx, r.UserID, r.Object); err == nil {
+				slog.Info("retained deletion dropped: the account exists", "user_id", r.UserID, "object", r.Object)
+			}
+			continue
+		}
 		for _, o := range h.userVaultObjects(r.UserID) {
 			if o.path != r.Object {
 				continue

@@ -173,9 +173,38 @@ func (h *Handler) populateVaultTokenAsync(sessionID, userID, username, password 
 		// objects before failing. Own context, since ctx may be what expired.
 		rctx, rcancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer rcancel()
-		if h.accountGone(rctx, userID) {
+		state := h.accountState(rctx, userID)
+		switch state {
+		case accountDeleted:
 			slog.Warn("account deleted while its Vault login was provisioned; removing it", "user_id", userID, "provision_error", provisionErr)
 			h.deleteUserVaultObjects(rctx, userID)
+		case accountUnknown:
+			// Treat it as gone: remove the login and policy now (a sign-in
+			// re-creates them if the account lives on). Not the transit key:
+			// for a live account it decrypts the stored keys. The sweep below
+			// settles all three once the account's state is known.
+			slog.Warn("could not confirm the account exists after provisioning its Vault login; removing the login and policy", "user_id", userID, "provision_error", provisionErr)
+			for _, o := range h.userVaultObjects(userID) {
+				if o.path == transitObject(userID) {
+					continue
+				}
+				if err := vaultCall(rctx, o.del); err != nil {
+					slog.Warn("could not remove a provisioned Vault object; retained", "user_id", userID, "object", o.path, "error", err)
+				}
+			}
+		}
+		// A failed provision (a timed-out write can still land later) or an
+		// unknown answer may leave objects for an account that is gone:
+		// record them all for the sweep, which deletes them only once the
+		// account is certainly gone and drops them while it exists.
+		if provisionErr != nil || state == accountUnknown {
+			reason := "sign-in provisioning: account state unknown"
+			if provisionErr != nil {
+				reason = "sign-in provisioning failed: " + provisionErr.Error()
+			}
+			h.retainUserVaultObjects(rctx, userID, reason)
+		}
+		if state != accountExists {
 			return
 		}
 		if provisionErr != nil {
@@ -2057,11 +2086,28 @@ type MFASetupResponse struct {
 	BackupCodes []string `json:"backup_codes"`
 }
 
+// Registration makes a run of database and Vault calls. Under a slow Vault one
+// took over 15 s in production (2026-12-11), past the server's WriteTimeout:
+// the account was created, but net/http dropped the connection unanswered and
+// the proxy answered the caller with a 502 (and a retry got 409). So, as for
+// account deletion, registration sets its own write deadline and bounds its
+// work inside it. Vault provisioning is best-effort (a sign-in provisions what
+// is missing), so it gets a limit of its own that leaves time for the account's
+// signing key and the reply.
+var (
+	registerTimeout      = 90 * time.Second // the registration's whole budget
+	registerWriteMargin  = 10 * time.Second // time left after it to write the reply
+	registerVaultTimeout = 30 * time.Second // Vault provisioning's share of it
+)
+
 func (h *Handler) handleUserRegister(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		h.errorResponse(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	extendWriteDeadline(w, registerTimeout+registerWriteMargin, "registration")
+	ctx, cancel := context.WithTimeout(r.Context(), registerTimeout)
+	defer cancel()
 
 	var req RegisterRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -2084,14 +2130,14 @@ func (h *Handler) handleUserRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Check if username exists
-	if _, err := h.storage.GetUserByUsername(r.Context(), req.Username); err == nil {
+	if _, err := h.storage.GetUserByUsername(ctx, req.Username); err == nil {
 		h.errorResponse(w, http.StatusConflict, "username already exists")
 		return
 	}
 
 	// Check if email exists (if provided)
 	if req.Email != "" {
-		if _, err := h.storage.GetUserByEmail(r.Context(), req.Email); err == nil {
+		if _, err := h.storage.GetUserByEmail(ctx, req.Email); err == nil {
 			h.errorResponse(w, http.StatusConflict, "email already exists")
 			return
 		}
@@ -2113,7 +2159,7 @@ func (h *Handler) handleUserRegister(w http.ResponseWriter, r *http.Request) {
 
 	// Derive identity pubkey deterministically from user ID
 	// Every signer user gets a Nostr identity for cross-service authorization
-	identityPubkey, err := h.storage.DeriveUserPubkey(r.Context(), userID)
+	identityPubkey, err := h.storage.DeriveUserPubkey(ctx, userID)
 	if err != nil {
 		slog.Error("failed to derive identity pubkey", "error", err, "user_id", userID)
 		h.errorResponse(w, http.StatusInternalServerError, "failed to generate identity")
@@ -2132,7 +2178,7 @@ func (h *Handler) handleUserRegister(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:    now,
 	}
 
-	if err := h.storage.CreateUser(r.Context(), user); err != nil {
+	if err := h.storage.CreateUser(ctx, user); err != nil {
 		if err == storage.ErrUserExists {
 			h.errorResponse(w, http.StatusConflict, "user already exists")
 			return
@@ -2144,7 +2190,10 @@ func (h *Handler) handleUserRegister(w http.ResponseWriter, r *http.Request) {
 	// Provision Vault resources for the user (transit key, policy, userpass account)
 	// This enables per-user key encryption where only the user can decrypt their keys
 	if h.vaultClient != nil && h.config.Vault.Enabled {
-		if err := h.vaultClient.ProvisionUser(r.Context(), userID, req.Username, req.Password); err != nil {
+		vctx, vcancel := context.WithTimeout(ctx, registerVaultTimeout)
+		err := h.vaultClient.ProvisionUser(vctx, userID, req.Username, req.Password)
+		vcancel()
+		if err != nil {
 			// Log the error but don't fail registration - Vault can be provisioned later
 			// However, key operations will fail until Vault is properly set up
 			slog.Error("failed to provision vault user", "error", err, "user_id", userID)
@@ -2158,13 +2207,13 @@ func (h *Handler) handleUserRegister(w http.ResponseWriter, r *http.Request) {
 	// we log and still return success — the user can create a key later.
 	// The Primary key is the user's identity under the Option A model.
 	var primaryKey *storage.Key
-	if key, err := h.createInitialSigningKey(r.Context(), userID, "Primary", req.ImportNsec, req.Password); err != nil {
+	if key, err := h.createInitialSigningKey(ctx, userID, "Primary", req.ImportNsec, req.Password); err != nil {
 		slog.Warn("failed to create initial signing key", "error", err, "user_id", userID)
 	} else {
 		primaryKey = key
 		// "Primary" above is only a default display name the user may rename.
 		// What actually makes this the identity key is the attribute, set here.
-		if err := h.storage.SetPrimaryKey(r.Context(), userID, key.ID); err != nil {
+		if err := h.storage.SetPrimaryKey(ctx, userID, key.ID); err != nil {
 			slog.Warn("failed to flag initial key as primary", "error", err, "user_id", userID, "key_id", key.ID)
 		} else {
 			key.IsPrimary = true
@@ -2179,8 +2228,8 @@ func (h *Handler) handleUserRegister(w http.ResponseWriter, r *http.Request) {
 	// a usable platform identity until a key is created. Best-effort: platform
 	// linking is supplementary and never fails registration.
 	if primaryKey != nil {
-		h.reconcilePlatformIdentity(r.Context(), user)
-	} else if err := h.storage.EnsurePlatformUser(r.Context(), user.Pubkey); err != nil {
+		h.reconcilePlatformIdentity(ctx, user)
+	} else if err := h.storage.EnsurePlatformUser(ctx, user.Pubkey); err != nil {
 		slog.Warn("failed to ensure platform user", "error", err, "pubkey", shorten.ID(user.Pubkey))
 	}
 
