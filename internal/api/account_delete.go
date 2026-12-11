@@ -232,12 +232,52 @@ func (h *Handler) deleteUserVaultObjects(ctx context.Context, userID string) (re
 // accountGone reports whether the account is certainly deleted. A storage
 // error is not "gone": the caller then proceeds as before.
 func (h *Handler) accountGone(ctx context.Context, userID string) bool {
-	_, err := h.storage.GetUser(ctx, userID)
-	return errors.Is(err, storage.ErrUserNotFound)
+	return h.accountState(ctx, userID) == accountDeleted
 }
 
-// sweepRetainedDeletions retries every retained deletion and returns how many
-// it cleared.
+type accountExistence int
+
+const (
+	accountExists accountExistence = iota
+	accountDeleted
+	accountUnknown // the lookup failed: it may exist or not
+)
+
+// accountState says whether the account exists, is certainly gone, or could
+// not be looked up.
+func (h *Handler) accountState(ctx context.Context, userID string) accountExistence {
+	_, err := h.storage.GetUser(ctx, userID)
+	switch {
+	case err == nil:
+		return accountExists
+	case errors.Is(err, storage.ErrUserNotFound):
+		return accountDeleted
+	default:
+		return accountUnknown
+	}
+}
+
+// retainUserVaultObjects records all of an account's Vault objects for the
+// sweep, which deletes them only once the account is certainly gone and drops
+// the records while it exists. Used where objects may exist, or may yet be
+// written, for an account that may be gone: so it is safe for a live account.
+func (h *Handler) retainUserVaultObjects(ctx context.Context, userID, reason string) {
+	if h.accountVault == nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordRetainedTimeout)
+	defer cancel()
+	for _, o := range h.userVaultObjects(userID) {
+		if err := h.storage.RecordRetainedDeletion(rctx, userID, o.path, reason); err != nil {
+			slog.Error("failed to record retained deletion", "user_id", userID, "object", o.path, "error", err)
+		}
+	}
+}
+
+// sweepRetainedDeletions retries every retained deletion of an account that is
+// certainly gone and returns how many it cleared. Records of an account that
+// exists are dropped without deleting anything; records whose account cannot
+// be looked up are kept for the next sweep.
 func (h *Handler) sweepRetainedDeletions(ctx context.Context) int {
 	if h.accountVault == nil {
 		return 0
@@ -248,7 +288,26 @@ func (h *Handler) sweepRetainedDeletions(ctx context.Context) int {
 		return 0
 	}
 	cleared := 0
+	state := map[string]accountExistence{}
 	for _, r := range pending {
+		st, seen := state[r.UserID]
+		if !seen {
+			st = h.accountState(ctx, r.UserID)
+			state[r.UserID] = st
+		}
+		switch st {
+		case accountUnknown:
+			continue // keep the record; try again next sweep
+		case accountExists:
+			// Recorded by a sign-in's failed or uncertain provisioning for an
+			// account that turned out to live on. Its objects are its own (the
+			// transit key decrypts its stored keys): never delete them. An
+			// account deleted later is handled by its own deletion.
+			if err := h.storage.ClearRetainedDeletion(ctx, r.UserID, r.Object); err == nil {
+				slog.Info("retained deletion dropped: the account exists", "user_id", r.UserID, "object", r.Object)
+			}
+			continue
+		}
 		for _, o := range h.userVaultObjects(r.UserID) {
 			if o.path != r.Object {
 				continue

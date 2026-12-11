@@ -173,9 +173,38 @@ func (h *Handler) populateVaultTokenAsync(sessionID, userID, username, password 
 		// objects before failing. Own context, since ctx may be what expired.
 		rctx, rcancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer rcancel()
-		if h.accountGone(rctx, userID) {
+		state := h.accountState(rctx, userID)
+		switch state {
+		case accountDeleted:
 			slog.Warn("account deleted while its Vault login was provisioned; removing it", "user_id", userID, "provision_error", provisionErr)
 			h.deleteUserVaultObjects(rctx, userID)
+		case accountUnknown:
+			// Treat it as gone: remove the login and policy now (a sign-in
+			// re-creates them if the account lives on). Not the transit key:
+			// for a live account it decrypts the stored keys. The sweep below
+			// settles all three once the account's state is known.
+			slog.Warn("could not confirm the account exists after provisioning its Vault login; removing the login and policy", "user_id", userID, "provision_error", provisionErr)
+			for _, o := range h.userVaultObjects(userID) {
+				if o.path == transitObject(userID) {
+					continue
+				}
+				if err := vaultCall(rctx, o.del); err != nil {
+					slog.Warn("could not remove a provisioned Vault object; retained", "user_id", userID, "object", o.path, "error", err)
+				}
+			}
+		}
+		// A failed provision (a timed-out write can still land later) or an
+		// unknown answer may leave objects for an account that is gone:
+		// record them all for the sweep, which deletes them only once the
+		// account is certainly gone and drops them while it exists.
+		if provisionErr != nil || state == accountUnknown {
+			reason := "sign-in provisioning: account state unknown"
+			if provisionErr != nil {
+				reason = "sign-in provisioning failed: " + provisionErr.Error()
+			}
+			h.retainUserVaultObjects(rctx, userID, reason)
+		}
+		if state != accountExists {
 			return
 		}
 		if provisionErr != nil {
