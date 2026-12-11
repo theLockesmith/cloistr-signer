@@ -5592,6 +5592,13 @@ func (h *Handler) handleImportFrostShare(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		frostKeyID = existingKey.ID
+		// The bundle was checked against itself; it must also describe this key.
+		if existingKey.Threshold != bundle.Threshold || existingKey.TotalShares != bundle.TotalShares ||
+			!bytes.Equal(existingKey.GroupPublicKey, checked.GroupPublicKey) ||
+			!bytes.Equal(existingKey.VerificationShares, checked.VerificationShares) {
+			h.errorResponse(w, http.StatusBadRequest, "share does not belong to this key")
+			return
+		}
 
 		// Check if share already exists
 		existingShare, err := h.storage.GetFrostShareByKeyAndIndex(r.Context(), frostKeyID, bundle.ShareIndex)
