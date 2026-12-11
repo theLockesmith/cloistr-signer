@@ -27,6 +27,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/metrics"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nostr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/ratelimit"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/relayaddr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/seal"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/sessionstore"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
@@ -85,6 +86,22 @@ func main() {
 	// which coder/websocket (transitively via go-nostr) respects. This
 	// is the "all outbound through Tor" mode - per-key gating requires
 	// the upstream dialer hook work documented in TorConfig.
+	// Every relay connection is checked against one address policy: our own
+	// configured relays, and public wss:// addresses that do not bypass the egress
+	// proxy. Websocket dials use http.DefaultClient, so redirects are checked there.
+	{
+		own := append([]string{}, cfg.Relays...)
+		for internal, public := range cfg.RelayPublicMappings {
+			own = append(own, internal, public)
+		}
+		noProxy := os.Getenv("NO_PROXY")
+		if noProxy == "" {
+			noProxy = os.Getenv("no_proxy")
+		}
+		relayaddr.Use(relayaddr.NewPolicy(own, noProxy))
+		http.DefaultClient.CheckRedirect = relayaddr.CheckRedirect
+	}
+
 	if cfg.Tor.SOCKS5URL != "" {
 		os.Setenv("HTTP_PROXY", cfg.Tor.SOCKS5URL)
 		os.Setenv("HTTPS_PROXY", cfg.Tor.SOCKS5URL)

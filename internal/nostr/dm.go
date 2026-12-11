@@ -260,7 +260,7 @@ func (c *Client) reconnectDMsWithAuth(ctx context.Context, privateKey string, fi
 
 	for _, url := range c.relayURLs {
 		if _, exists := c.relays[url]; !exists {
-			relay, err := nostr.RelayConnect(ctx, url)
+			relay, err := relayConnect(ctx, url)
 			if err != nil {
 				slog.Debug("DM reconnect failed", "url", url, "error", err)
 				continue
