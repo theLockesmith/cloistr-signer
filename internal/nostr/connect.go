@@ -13,5 +13,5 @@ func relayConnect(ctx context.Context, url string) (*nostr.Relay, error) {
 	if err := relayaddr.Allowed(url); err != nil {
 		return nil, err
 	}
-	return nostr.RelayConnect(ctx, url)
+	return nostr.RelayConnect(ctx, url, relayaddr.RelayOptions(url)...)
 }

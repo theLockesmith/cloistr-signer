@@ -150,7 +150,7 @@ func (c *Client) Connect(ctx context.Context, bunkerURI string, localPrivkey, lo
 			lastErr = err
 			continue
 		}
-		relay, err := nostr.RelayConnect(connCtx, relayURL)
+		relay, err := nostr.RelayConnect(connCtx, relayURL, relayaddr.RelayOptions(relayURL)...)
 		if err != nil {
 			lastErr = err
 			slog.Warn("failed to connect to upstream relay", "relay", relayURL, "error", err)

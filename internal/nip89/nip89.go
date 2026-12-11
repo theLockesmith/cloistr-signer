@@ -112,7 +112,7 @@ func (p *Publisher) PublishHandler(ctx context.Context, info *AppHandlerInfo) er
 				slog.Warn("relay address not allowed for NIP-89", "relay", url)
 				return
 			}
-			relay, err := nostr.RelayConnect(ctx, url)
+			relay, err := nostr.RelayConnect(ctx, url, relayaddr.RelayOptions(url)...)
 			if err != nil {
 				slog.Warn("failed to connect to relay for NIP-89", "relay", url, "error", err)
 				return

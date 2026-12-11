@@ -106,3 +106,19 @@ func TestUse(t *testing.T) {
 		t.Error("the installed policy was not used")
 	}
 }
+
+// Our own relays connect as configured; any other relay gets the guarded client.
+func TestRelayOptions(t *testing.T) {
+	defer Use(nil)
+	Use(nil)
+	if RelayOptions("wss://relay.damus.io") != nil || HTTPClient() != http.DefaultClient {
+		t.Error("options without a policy")
+	}
+	Use(prodPolicy())
+	if RelayOptions("ws://cloistr-relay") != nil {
+		t.Error("our own relay got the guarded client")
+	}
+	if len(RelayOptions("wss://relay.damus.io")) != 1 || HTTPClient() == http.DefaultClient {
+		t.Error("an outside relay did not get the guarded client")
+	}
+}

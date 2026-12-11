@@ -1419,7 +1419,9 @@ func (h *Handler) fetchNIP11(relayURL string) *NIP11Info {
 	httpURL := strings.Replace(relayURL, "wss://", "https://", 1)
 	httpURL = strings.Replace(httpURL, "ws://", "http://", 1)
 
-	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: relayaddr.CheckRedirect}
+	client := *relayaddr.HTTPClient() // public addresses only, redirects checked
+	client.Timeout = 5 * time.Second
+	client.CheckRedirect = relayaddr.CheckRedirect
 	req, err := http.NewRequest("GET", httpURL, nil)
 	if err != nil {
 		return nil

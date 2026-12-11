@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/nbd-wtf/go-nostr"
 )
 
 // ErrNotAllowed is wrapped by every refusal.
@@ -194,7 +196,14 @@ var current atomic.Pointer[Policy]
 
 // Use installs the policy every relay connection is checked against. Until it is
 // called nothing is checked; the signer installs it at startup.
-func Use(p *Policy) { current.Store(p) }
+func Use(p *Policy) {
+	current.Store(p)
+	if p == nil {
+		guardedClient.Store(nil)
+		return
+	}
+	guardedClient.Store(&http.Client{Transport: p.Transport(), CheckRedirect: CheckRedirect})
+}
 
 // Allowed checks raw against the installed policy.
 func Allowed(raw string) error {
@@ -206,3 +215,32 @@ func Allowed(raw string) error {
 
 // Installed reports whether a policy has been installed.
 func Installed() bool { return current.Load() != nil }
+
+// IsConfigured reports whether raw is one of our own relays, exactly as configured.
+func (p *Policy) IsConfigured(raw string) bool {
+	n, ok := normalise(raw)
+	return ok && p.configured[n]
+}
+
+var guardedClient atomic.Pointer[http.Client]
+
+// HTTPClient returns the client for connections the installed policy checks: it
+// dials public addresses only (the egress proxy excepted) and checks redirects.
+// Without an installed policy it returns http.DefaultClient.
+func HTTPClient() *http.Client {
+	if c := guardedClient.Load(); c != nil {
+		return c
+	}
+	return http.DefaultClient
+}
+
+// RelayOptions returns the options for connecting to raw: our own configured
+// relays are dialled as they are (they live at in-cluster addresses), every other
+// relay through HTTPClient.
+func RelayOptions(raw string) []nostr.RelayOption {
+	p := current.Load()
+	if p == nil || p.IsConfigured(raw) {
+		return nil
+	}
+	return []nostr.RelayOption{nostr.WithHTTPClient(HTTPClient())}
+}
