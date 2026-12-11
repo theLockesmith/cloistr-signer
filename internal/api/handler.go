@@ -24,7 +24,9 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/frost"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/logintime"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nip05"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/ratelimit"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/signer"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/vault"
@@ -735,6 +737,11 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if nip05.IsReserved(req.Name) {
+		h.errorResponse(w, http.StatusBadRequest, nip05.ReservedNameError)
+		return
+	}
+
 	// Handle proxy keys differently
 	if req.KeyType == storage.KeyTypeProxy || req.BunkerURI != "" {
 		h.handleCreateProxyKey(w, r, req)
@@ -831,7 +838,7 @@ func (h *Handler) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	// Register key with signer for immediate use
 	h.signer.RegisterKey(pubkey, privateKey)
 
-	slog.Info("created key", "name", req.Name, "pubkey", pubkey[:16]+"...")
+	slog.Info("created key", "name", req.Name, "pubkey", shorten.ID(pubkey))
 
 	h.jsonResponse(w, http.StatusCreated, KeyResponse{
 		ID:              key.ID,
@@ -943,8 +950,8 @@ func (h *Handler) handleCreateProxyKey(w http.ResponseWriter, r *http.Request, r
 
 	slog.Info("created proxy key",
 		"name", req.Name,
-		"local_pubkey", localPubkey[:16]+"...",
-		"upstream_pubkey", uri.SignerPubkey[:16]+"...",
+		"local_pubkey", shorten.ID(localPubkey),
+		"upstream_pubkey", shorten.ID(uri.SignerPubkey),
 	)
 
 	h.jsonResponse(w, http.StatusCreated, KeyResponse{
@@ -1047,6 +1054,11 @@ func (h *Handler) handleUpdateKey(w http.ResponseWriter, r *http.Request, id str
 
 	// Apply updates
 	if req.Name != nil {
+		// A key that already has a reserved name can still be saved with it.
+		if *req.Name != key.Name && nip05.IsReserved(*req.Name) {
+			h.errorResponse(w, http.StatusBadRequest, nip05.ReservedNameError)
+			return
+		}
 		key.Name = *req.Name
 	}
 	if req.RequireApproval != nil {
@@ -1386,7 +1398,7 @@ func (h *Handler) handleSetPermission(w http.ResponseWriter, r *http.Request, ke
 
 	slog.Info("set permission",
 		"key", keyID,
-		"user", req.UserPubkey[:16]+"...",
+		"user", shorten.ID(req.UserPubkey),
 		"methods", req.Methods,
 	)
 
@@ -1430,7 +1442,7 @@ func (h *Handler) handleDeletePermission(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	slog.Info("deleted permission", "key", keyID, "user", pubkey[:16]+"...")
+	slog.Info("deleted permission", "key", keyID, "user", shorten.ID(pubkey))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1510,7 +1522,7 @@ func (h *Handler) handleRenewPermission(w http.ResponseWriter, r *http.Request, 
 	}
 
 	slog.Info("grant renewed by key owner",
-		"key", key.Pubkey[:16]+"...",
+		"key", shorten.ID(key.Pubkey),
 		"client", pubkey[:min(16, len(pubkey))]+"...",
 		"owner", claims.UserID,
 		"old_expires_at", perm.ExpiresAt.UTC(),
@@ -1563,7 +1575,7 @@ func (h *Handler) handleUpdatePermissionName(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	slog.Info("updated permission name", "key", keyID, "user", pubkey[:16]+"...", "name", req.CustomName)
+	slog.Info("updated permission name", "key", keyID, "user", shorten.ID(pubkey), "name", req.CustomName)
 	h.jsonResponse(w, http.StatusOK, map[string]string{"status": "updated"})
 }
 
@@ -1664,7 +1676,7 @@ func (h *Handler) requireRequestOwner(w http.ResponseWriter, r *http.Request, ke
 	if key.OwnerID != claims.UserID {
 		slog.Warn("rejected pending-request access for non-owner",
 			"user", claims.UserID,
-			"key", keyPubkey[:16]+"...",
+			"key", shorten.ID(keyPubkey),
 		)
 		h.errorResponse(w, http.StatusNotFound, notFoundMsg)
 		return false
@@ -1842,7 +1854,7 @@ func (h *Handler) handleApproveRequest(w http.ResponseWriter, r *http.Request, r
 
 	slog.Info("approved request",
 		"id", requestID,
-		"client", pendingReq.ClientPubkey[:16]+"...",
+		"client", shorten.ID(pendingReq.ClientPubkey),
 		"method", pendingReq.Method,
 		"remember", input.Remember,
 	)
@@ -1879,7 +1891,7 @@ func (h *Handler) handleDenyRequest(w http.ResponseWriter, r *http.Request, requ
 
 	slog.Info("denied request",
 		"id", requestID,
-		"client", pendingReq.ClientPubkey[:16]+"...",
+		"client", shorten.ID(pendingReq.ClientPubkey),
 		"method", pendingReq.Method,
 	)
 
@@ -2157,7 +2169,7 @@ func (h *Handler) handleUserRegister(w http.ResponseWriter, r *http.Request) {
 		} else {
 			key.IsPrimary = true
 		}
-		slog.Info("created initial signing key", "user_id", userID, "pubkey", key.Pubkey[:16]+"...")
+		slog.Info("created initial signing key", "user_id", userID, "pubkey", shorten.ID(key.Pubkey))
 	}
 
 	// Register the platform identity for cross-service authorization (Option A).
@@ -2169,7 +2181,7 @@ func (h *Handler) handleUserRegister(w http.ResponseWriter, r *http.Request) {
 	if primaryKey != nil {
 		h.reconcilePlatformIdentity(r.Context(), user)
 	} else if err := h.storage.EnsurePlatformUser(r.Context(), user.Pubkey); err != nil {
-		slog.Warn("failed to ensure platform user", "error", err, "pubkey", user.Pubkey[:16]+"...")
+		slog.Warn("failed to ensure platform user", "error", err, "pubkey", shorten.ID(user.Pubkey))
 	}
 
 	// Under Option A the account's identity is its signing key; user.Pubkey is
@@ -2181,10 +2193,10 @@ func (h *Handler) handleUserRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	if signingPubkey != "" {
 		slog.Info("user registered", "username", req.Username, "user_id", userID,
-			"signing_pubkey", signingPubkey[:16]+"...", "derived_pubkey", user.Pubkey[:16]+"...")
+			"signing_pubkey", shorten.ID(signingPubkey), "derived_pubkey", shorten.ID(user.Pubkey))
 	} else {
 		slog.Info("user registered", "username", req.Username, "user_id", userID,
-			"derived_pubkey", user.Pubkey[:16]+"...", "signing_pubkey", "none")
+			"derived_pubkey", shorten.ID(user.Pubkey), "signing_pubkey", "none")
 	}
 
 	h.jsonResponse(w, http.StatusCreated, UserResponse{
@@ -3308,7 +3320,7 @@ func (h *Handler) ensureNostrConnectKeyLoaded(ctx context.Context, sessionID, us
 	vaultEncryptor := crypto.NewVaultEncryptor(h.vaultClient, userID, session.VaultToken)
 	privateKey, ok := h.openVaultKey(ctx, vaultEncryptor, key)
 	if !ok {
-		slog.Warn("on-demand key load: decrypt failed", "user_id", userID, "pubkey", key.Pubkey[:16]+"...")
+		slog.Warn("on-demand key load: decrypt failed", "user_id", userID, "pubkey", shorten.ID(key.Pubkey))
 		return false
 	}
 	if key.IsProxy() {
@@ -3316,7 +3328,7 @@ func (h *Handler) ensureNostrConnectKeyLoaded(ctx context.Context, sessionID, us
 	} else {
 		h.signer.RegisterKey(key.Pubkey, privateKey)
 	}
-	slog.Info("on-demand loaded vault key for nostrconnect", "user_id", userID, "pubkey", key.Pubkey[:16]+"...")
+	slog.Info("on-demand loaded vault key for nostrconnect", "user_id", userID, "pubkey", shorten.ID(key.Pubkey))
 	return true
 }
 
@@ -3380,12 +3392,12 @@ func (h *Handler) rewrapLegacyLocalKeys(ctx context.Context, userID, passphrase 
 		privateKey, err := h.encryptor.Decrypt(key.EncryptedNsec)
 		if err != nil {
 			slog.Error("legacy re-wrap: decrypt failed, leaving key as-is",
-				"user_id", userID, "pubkey", key.Pubkey[:16]+"...", "error", err)
+				"user_id", userID, "pubkey", shorten.ID(key.Pubkey), "error", err)
 			continue
 		}
 		if derived, derr := nostr.GetPublicKey(privateKey); derr != nil || derived != key.Pubkey {
 			slog.Error("legacy re-wrap: decrypted key does not derive its stored pubkey, leaving key as-is",
-				"user_id", userID, "pubkey", key.Pubkey[:16]+"...")
+				"user_id", userID, "pubkey", shorten.ID(key.Pubkey))
 			continue
 		}
 
@@ -3402,14 +3414,14 @@ func (h *Handler) rewrapLegacyLocalKeys(ctx context.Context, userID, passphrase 
 		newCiphertext, err := pe.EncryptWithUserSalt(privateKey, salt)
 		if err != nil {
 			slog.Error("legacy re-wrap: re-encrypt failed, leaving key as-is",
-				"user_id", userID, "pubkey", key.Pubkey[:16]+"...", "error", err)
+				"user_id", userID, "pubkey", shorten.ID(key.Pubkey), "error", err)
 			continue
 		}
 		// The server-held copy is replaced, not retained (retaining it would keep
 		// the key server-decryptable), so the replacement must be proven first.
 		if got, err := verifier.Decrypt(newCiphertext); err != nil || got != privateKey {
 			slog.Error("legacy re-wrap: new ciphertext did not decrypt back to the key, leaving key as-is",
-				"user_id", userID, "pubkey", key.Pubkey[:16]+"...")
+				"user_id", userID, "pubkey", shorten.ID(key.Pubkey))
 			continue
 		}
 		wctx, cancel := context.WithTimeout(context.Background(), passphraseStoreTimeout)
@@ -3417,7 +3429,7 @@ func (h *Handler) rewrapLegacyLocalKeys(ctx context.Context, userID, passphrase 
 		cancel()
 		if err != nil {
 			slog.Error("legacy re-wrap: persisting new ciphertext failed, original retained",
-				"user_id", userID, "pubkey", key.Pubkey[:16]+"...", "error", err)
+				"user_id", userID, "pubkey", shorten.ID(key.Pubkey), "error", err)
 			continue
 		}
 
@@ -3429,7 +3441,7 @@ func (h *Handler) rewrapLegacyLocalKeys(ctx context.Context, userID, passphrase 
 		}
 		migrated++
 		slog.Info("re-wrapped legacy server-held key under the user's passphrase",
-			"user_id", userID, "pubkey", key.Pubkey[:16]+"...")
+			"user_id", userID, "pubkey", shorten.ID(key.Pubkey))
 	}
 
 	return migrated
@@ -3478,7 +3490,7 @@ func (h *Handler) loadUserPassphraseKeys(ctx context.Context, userID, passphrase
 			// Expected for keys wrapped under a previous passphrase that a
 			// password change failed to re-wrap; not fatal for the others.
 			slog.Warn("failed to decrypt passphrase-wrapped key",
-				"user_id", userID, "pubkey", key.Pubkey[:16]+"...", "error", err)
+				"user_id", userID, "pubkey", shorten.ID(key.Pubkey), "error", err)
 			continue
 		}
 		// Registered before any re-wrap below: a key signs as soon as it is read.
@@ -3493,7 +3505,7 @@ func (h *Handler) loadUserPassphraseKeys(ctx context.Context, userID, passphrase
 			// Both copies are left exactly as they are. Re-wrapping would make the
 			// unreadable current copy the retained one and lose the good copy.
 			slog.Error("passphrase-wrapped key readable only from its retained previous ciphertext; not re-wrapping",
-				"user_id", userID, "pubkey", key.Pubkey[:16]+"...")
+				"user_id", userID, "pubkey", shorten.ID(key.Pubkey))
 			continue
 		}
 		readable = append(readable, loadedPassphraseKey{key: key, plaintext: privateKey})
@@ -3612,12 +3624,12 @@ func (h *Handler) rewrapToUserSalt(userID, passphrase string, pe *crypto.Passphr
 		newCT, err := pe.EncryptWithUserSalt(t.plaintext, userSalt)
 		if err != nil {
 			slog.Error("pbk2 re-wrap: encrypt failed, key left as-is",
-				"user_id", userID, "pubkey", t.key.Pubkey[:16]+"...", "error", err)
+				"user_id", userID, "pubkey", shorten.ID(t.key.Pubkey), "error", err)
 			continue
 		}
 		if got, err := verifier.Decrypt(newCT); err != nil || got != t.plaintext {
 			slog.Error("pbk2 re-wrap: new ciphertext did not decrypt back to the key, key left as-is",
-				"user_id", userID, "pubkey", t.key.Pubkey[:16]+"...")
+				"user_id", userID, "pubkey", shorten.ID(t.key.Pubkey))
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), passphraseStoreTimeout)
@@ -3626,10 +3638,10 @@ func (h *Handler) rewrapToUserSalt(userID, passphrase string, pe *crypto.Passphr
 		switch {
 		case errors.Is(err, storage.ErrCiphertextChanged):
 			slog.Info("pbk2 re-wrap: key changed since it was read, left to its new writer",
-				"user_id", userID, "pubkey", t.key.Pubkey[:16]+"...")
+				"user_id", userID, "pubkey", shorten.ID(t.key.Pubkey))
 		case err != nil:
 			slog.Warn("pbk2 re-wrap: write failed, key left as-is",
-				"user_id", userID, "pubkey", t.key.Pubkey[:16]+"...", "error", err)
+				"user_id", userID, "pubkey", shorten.ID(t.key.Pubkey), "error", err)
 		default:
 			done++
 		}
@@ -3906,7 +3918,7 @@ func (h *Handler) openVaultKey(ctx context.Context, enc *crypto.VaultEncryptor, 
 // or raced re-wrap never costs the only readable copy. Failures are logged and
 // never stop the key from loading.
 func (h *Handler) rewrapLegacyVaultKey(ctx context.Context, enc *crypto.VaultEncryptor, key *storage.Key, privateKey string) {
-	short := key.Pubkey[:16] + "..."
+	short := shorten.ID(key.Pubkey)
 	newCT, err := enc.EncryptWithContext(ctx, privateKey)
 	if err != nil {
 		slog.Warn("legacy vault key: re-wrap skipped, encrypt failed; row left as is",
@@ -3956,17 +3968,17 @@ func decryptVaultKey(ctx context.Context, enc *crypto.VaultEncryptor, key *stora
 	rawPrivateKey, rerr := enc.DecryptRawWithContext(ctx, key.EncryptedNsec)
 	if rerr != nil {
 		slog.Error("failed to decrypt vault key (raw fallback also failed)",
-			"pubkey", key.Pubkey[:16]+"...", "primary_error", err, "raw_error", rerr)
+			"pubkey", shorten.ID(key.Pubkey), "primary_error", err, "raw_error", rerr)
 		return "", false, false
 	}
 	if derived, derr := nostr.GetPublicKey(rawPrivateKey); derr == nil && derived == key.Pubkey {
 		slog.Warn("recovered vault key via legacy raw-plaintext path (cmd/migrate format)",
-			"key_id", key.ID, "pubkey", key.Pubkey[:16]+"...")
+			"key_id", key.ID, "pubkey", shorten.ID(key.Pubkey))
 		return rawPrivateKey, true, true
 	}
 
 	slog.Error("decrypted vault key does not derive expected pubkey",
-		"stored_pubkey", key.Pubkey[:16]+"...",
+		"stored_pubkey", shorten.ID(key.Pubkey),
 		"std_privkey_len", len(privateKey),
 		"raw_privkey_len", len(rawPrivateKey),
 		"std_err", err,
@@ -3984,7 +3996,7 @@ func safeShortPrefix(s string) string {
 	if len(s) < 16 {
 		return fmt.Sprintf("<short:%d>", len(s))
 	}
-	return s[:16] + "..."
+	return shorten.ID(s)
 }
 
 // unloadUserVaultKeys removes a user's Vault-encrypted keys from the signer runtime.
@@ -4110,7 +4122,7 @@ func (h *Handler) handleBunkerConnect(w http.ResponseWriter, r *http.Request) {
 
 	bunkerURI := fmt.Sprintf("bunker://%s?%s", key.Pubkey, strings.Join(params, "&"))
 
-	slog.Info("generated bunker URI", "key", keyID, "pubkey", key.Pubkey[:16]+"...")
+	slog.Info("generated bunker URI", "key", keyID, "pubkey", shorten.ID(key.Pubkey))
 
 	h.jsonResponse(w, http.StatusOK, BunkerConnectResponse{
 		BunkerURI:    bunkerURI,
@@ -4268,7 +4280,7 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 		status, body, ferr := h.forward.forwardSession(r.Context(), key.Pubkey, fr)
 		if ferr == nil {
 			slog.Info("nostrconnect (connect form) forwarded to the replica holding the key",
-				"client", clientPubkey[:16]+"...", "key", req.KeyID, "status", status)
+				"client", shorten.ID(clientPubkey), "key", req.KeyID, "status", status)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(status)
 			_, _ = w.Write(body)
@@ -4299,7 +4311,7 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 
 	slog.Info("nostrconnect established",
 		"app", appName,
-		"client", clientPubkey[:16]+"...",
+		"client", shorten.ID(clientPubkey),
 		"key", req.KeyID,
 		"relay", relay,
 	)
@@ -4482,7 +4494,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		slog.Info("nostrconnect auto-approved (prior consent)",
-			"app", appName, "client", clientPubkey[:16]+"...", "key", req.KeyID)
+			"app", appName, "client", shorten.ID(clientPubkey), "key", req.KeyID)
 		h.jsonResponse(w, http.StatusOK, NostrConnectSessionResponse{
 			Success:      true,
 			AppName:      appName,
@@ -4502,7 +4514,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		slog.Info("nostrconnect approved with first-time consent",
-			"app", appName, "client", clientPubkey[:16]+"...", "key", req.KeyID)
+			"app", appName, "client", shorten.ID(clientPubkey), "key", req.KeyID)
 		h.jsonResponse(w, http.StatusOK, NostrConnectSessionResponse{
 			Success:      true,
 			AppName:      appName,
@@ -4516,7 +4528,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 		// require explicit approval for new app connections. Ask the client to
 		// show a consent prompt, then re-POST with consent=true.
 		slog.Info("nostrconnect consent required (key requires approval)",
-			"app", appName, "client", clientPubkey[:16]+"...", "user", claims.UserID)
+			"app", appName, "client", shorten.ID(clientPubkey), "user", claims.UserID)
 		h.jsonResponse(w, http.StatusOK, NostrConnectSessionResponse{
 			ConsentRequired: true,
 			AppID:           clientPubkey,
@@ -4552,7 +4564,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 			status, body, ferr := h.forward.forwardSession(r.Context(), key.Pubkey, fr)
 			if ferr == nil {
 				slog.Info("nostrconnect forwarded to the replica holding the key",
-					"client", clientPubkey[:16]+"...", "key", req.KeyID, "status", status)
+					"client", shorten.ID(clientPubkey), "key", req.KeyID, "status", status)
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(status)
 				_, _ = w.Write(body)
@@ -4565,7 +4577,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 		}
 		if !h.signer.IsKeyLoaded(key.Pubkey) {
 			slog.Warn("nostrconnect refused: key not unlocked on this replica",
-				"client", clientPubkey[:16]+"...", "key", req.KeyID, "user", claims.UserID)
+				"client", shorten.ID(clientPubkey), "key", req.KeyID, "user", claims.UserID)
 			h.errorResponseCode(w, http.StatusConflict, "key_locked",
 				"Your signing key is locked on this server. Sign in with your password to unlock it.")
 			return
@@ -4585,7 +4597,7 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		slog.Info("nostrconnect auto-approved (opt-out default)",
-			"app", appName, "client", clientPubkey[:16]+"...", "key", req.KeyID)
+			"app", appName, "client", shorten.ID(clientPubkey), "key", req.KeyID)
 		h.jsonResponse(w, http.StatusOK, NostrConnectSessionResponse{
 			Success:      true,
 			AppName:      appName,
@@ -4635,10 +4647,10 @@ func (h *Handler) handleNostrConnectRevoke(w http.ResponseWriter, r *http.Reques
 		}
 		for _, k := range userKeys {
 			if dErr := h.storage.DeletePermission(r.Context(), k.Pubkey, body.AppID); dErr != nil {
-				slog.Debug("revoke: delete permission", "error", dErr, "key", k.Pubkey[:16]+"...", "app", body.AppID[:16]+"...")
+				slog.Debug("revoke: delete permission", "error", dErr, "key", shorten.ID(k.Pubkey), "app", shorten.ID(body.AppID))
 			}
 		}
-		slog.Info("nostrconnect revoked for app", "app_id", body.AppID[:16]+"...", "user_id", claims.UserID)
+		slog.Info("nostrconnect revoked for app", "app_id", shorten.ID(body.AppID), "user_id", claims.UserID)
 		h.jsonResponse(w, http.StatusOK, map[string]string{"message": "app connection revoked"})
 		return
 	}
@@ -4753,7 +4765,8 @@ func (h *Handler) handleNIP05(w http.ResponseWriter, r *http.Request) {
 	// - Skip keys with no user-set name. Falling back to the random key ID
 	//   used to enumerate every key here, even unnamed ones. A key is only
 	//   discoverable via NIP-05 if the owner named it.
-	if name == "" {
+	// The root name is never answered from a user's key either.
+	if name == "" || name == nip05.RootName {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		json.NewEncoder(w).Encode(response)
@@ -4777,9 +4790,7 @@ func (h *Handler) handleNIP05(w http.ResponseWriter, r *http.Request) {
 		if key.Name == "" {
 			continue
 		}
-		// Sanitize name for NIP-05 (lowercase, no spaces)
-		keyName := strings.ToLower(strings.ReplaceAll(key.Name, " ", "-"))
-		if name != keyName {
+		if name != nip05.LocalPart(key.Name) {
 			continue
 		}
 
@@ -5485,60 +5496,23 @@ func (h *Handler) handleImportFrostShare(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Validate required fields
-	if bundle.ShareData == "" {
-		h.errorResponse(w, http.StatusBadRequest, "share_data is required")
-		return
-	}
-	if bundle.GroupPublicKey == "" {
-		h.errorResponse(w, http.StatusBadRequest, "group_public_key is required")
-		return
-	}
-	if bundle.Threshold < 1 || bundle.TotalShares < bundle.Threshold {
-		h.errorResponse(w, http.StatusBadRequest, "invalid threshold configuration")
-		return
-	}
-	if bundle.ShareIndex < 1 || bundle.ShareIndex > bundle.TotalShares {
-		h.errorResponse(w, http.StatusBadRequest, "invalid share_index")
-		return
-	}
-
-	// Decode share data
-	shareData, err := hex.DecodeString(bundle.ShareData)
+	checked, err := bundle.Check()
 	if err != nil {
-		h.errorResponse(w, http.StatusBadRequest, "invalid share_data: must be hex encoded")
+		h.errorResponse(w, http.StatusBadRequest, err.Error())
 		return
 	}
-
-	// Decode group public key
-	groupPubKey, err := hex.DecodeString(bundle.GroupPublicKey)
-	if err != nil {
-		h.errorResponse(w, http.StatusBadRequest, "invalid group_public_key: must be hex encoded")
-		return
-	}
-
-	// Decode verification shares
-	var verificationShares []byte
-	if bundle.VerificationShares != "" {
-		verificationShares, err = hex.DecodeString(bundle.VerificationShares)
-		if err != nil {
-			h.errorResponse(w, http.StatusBadRequest, "invalid verification_shares: must be hex encoded")
-			return
-		}
-	}
-
-	// Calculate the Nostr pubkey from the group public key
-	pubkey := frost.HexEncode(groupPubKey)
-	if len(groupPubKey) == 33 {
-		// Compressed format - extract x-coordinate
-		pubkey = hex.EncodeToString(groupPubKey[1:])
-	}
+	pubkey := checked.Pubkey
 
 	// Check if the FROST key already exists (by pubkey)
 	existingKey, err := h.storage.GetFrostKeyByPubkey(r.Context(), pubkey)
+	if err != nil && !errors.Is(err, storage.ErrFrostKeyNotFound) {
+		h.errorResponse(w, http.StatusInternalServerError, "failed to look up FROST key")
+		return
+	}
+	var newKey *storage.FrostKey
 	var frostKeyID string
 
-	if err == nil && existingKey != nil {
+	if err == nil {
 		// Key exists - it must be the caller's before anything is written into it.
 		// Not-found rather than forbidden, so a stranger cannot confirm a key exists
 		// by probing pubkeys.
@@ -5555,16 +5529,16 @@ func (h *Handler) handleImportFrostShare(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	} else {
-		// Key doesn't exist - create it
+		// Key doesn't exist - create it, once the share is ready to store with it
 		frostKeyID = generateAPIID()
-		newKey := &storage.FrostKey{
+		newKey = &storage.FrostKey{
 			ID:                 frostKeyID,
-			Name:               fmt.Sprintf("Imported %s", pubkey[:8]),
+			Name:               "Imported " + shorten.To(pubkey, 8),
 			Pubkey:             pubkey,
 			Threshold:          bundle.Threshold,
 			TotalShares:        bundle.TotalShares,
-			GroupPublicKey:     groupPubKey,
-			VerificationShares: verificationShares,
+			GroupPublicKey:     checked.GroupPublicKey,
+			VerificationShares: checked.VerificationShares,
 			CreatedAt:          time.Now(),
 			CreatedBy:          "import",
 			// OwnerID is the whole point of this change. Without it the key is
@@ -5572,26 +5546,33 @@ func (h *Handler) handleImportFrostShare(w http.ResponseWriter, r *http.Request)
 			// and export.
 			OwnerID: claims.UserID,
 		}
-
-		if err := h.storage.CreateFrostKey(r.Context(), newKey); err != nil {
-			slog.Error("failed to create FROST key", "error", err)
-			h.errorResponse(w, http.StatusInternalServerError, "failed to create FROST key")
-			return
-		}
-		slog.Info("created FROST key from import", "key_id", frostKeyID, "pubkey", pubkey[:16]+"...")
 	}
 
 	// Import the share
-	share, err := h.frostKeyGen.ImportShare(frostKeyID, bundle.ShareIndex, shareData, true)
+	share, err := h.frostKeyGen.ImportShare(frostKeyID, bundle.ShareIndex, checked.ShareData, true)
 	if err != nil {
 		slog.Error("failed to import share", "error", err, "key_id", frostKeyID)
 		h.errorResponse(w, http.StatusInternalServerError, "failed to import share: "+err.Error())
 		return
 	}
 
+	if newKey != nil {
+		if err := h.storage.CreateFrostKey(r.Context(), newKey); err != nil {
+			slog.Error("failed to create FROST key", "error", err)
+			h.errorResponse(w, http.StatusInternalServerError, "failed to create FROST key")
+			return
+		}
+		slog.Info("created FROST key from import", "key_id", frostKeyID, "pubkey", shorten.ID(pubkey))
+	}
+
 	// Store the share
 	if err := h.storage.CreateFrostShare(r.Context(), share); err != nil {
 		slog.Error("failed to store share", "error", err, "key_id", frostKeyID)
+		if newKey != nil {
+			if err := h.storage.DeleteFrostKey(r.Context(), frostKeyID); err != nil {
+				slog.Error("failed to remove the FROST key created for that share", "error", err, "key_id", frostKeyID)
+			}
+		}
 		h.errorResponse(w, http.StatusInternalServerError, "failed to store share")
 		return
 	}
@@ -5727,7 +5708,7 @@ func (h *Handler) handleAdminUserByPubkey(w http.ResponseWriter, r *http.Request
 				h.errorResponse(w, http.StatusInternalServerError, "failed to grant access")
 				return
 			}
-			slog.Info("service access granted", "pubkey", pubkey[:16]+"...", "service", serviceSlug)
+			slog.Info("service access granted", "pubkey", shorten.ID(pubkey), "service", serviceSlug)
 			h.jsonResponse(w, http.StatusOK, map[string]string{"status": "granted"})
 
 		case http.MethodDelete:
@@ -5736,7 +5717,7 @@ func (h *Handler) handleAdminUserByPubkey(w http.ResponseWriter, r *http.Request
 				h.errorResponse(w, http.StatusInternalServerError, "failed to revoke access")
 				return
 			}
-			slog.Info("service access revoked", "pubkey", pubkey[:16]+"...", "service", serviceSlug)
+			slog.Info("service access revoked", "pubkey", shorten.ID(pubkey), "service", serviceSlug)
 			h.jsonResponse(w, http.StatusOK, map[string]string{"status": "revoked"})
 
 		default:

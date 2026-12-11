@@ -237,6 +237,10 @@ func TestHandler_processCommand_CreateKey(t *testing.T) {
 
 	ctx := context.Background()
 
+	if got := handler.processCommand(ctx, "create_key _"); !strings.Contains(got, "reserved") {
+		t.Errorf("create_key _ = %q, want a refusal", got)
+	}
+
 	response := handler.processCommand(ctx, "create_key MyNewKey")
 	if !strings.Contains(response, "Key Created") {
 		t.Error("create_key should confirm creation")
@@ -566,27 +570,6 @@ func TestHandler_GetAdminStats(t *testing.T) {
 	}
 	if stats["authorization_timeout"] != 120 {
 		t.Errorf("authorization_timeout = %v, want 120", stats["authorization_timeout"])
-	}
-}
-
-func TestTruncate(t *testing.T) {
-	tests := []struct {
-		input  string
-		maxLen int
-		want   string
-	}{
-		{"hello", 10, "hello"},
-		{"hello world", 5, "hello..."},
-		{"abc", 3, "abc"},
-		{"", 5, ""},
-		{"test", 4, "test"},
-	}
-
-	for _, tt := range tests {
-		got := truncate(tt.input, tt.maxLen)
-		if got != tt.want {
-			t.Errorf("truncate(%q, %d) = %q, want %q", tt.input, tt.maxLen, got, tt.want)
-		}
 	}
 }
 

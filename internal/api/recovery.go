@@ -19,6 +19,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/auth"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/ratelimit"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -623,7 +624,7 @@ func randomHex(n int) (string, error) {
 
 func safePubkeyPrefix(pubkey string) string {
 	if len(pubkey) >= 16 {
-		return pubkey[:16] + "..."
+		return shorten.ID(pubkey)
 	}
 	return pubkey
 }

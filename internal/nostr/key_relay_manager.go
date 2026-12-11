@@ -12,6 +12,7 @@ import (
 	"github.com/nbd-wtf/go-nostr/nip13"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/metrics"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 )
 
 // KeyRelayManager manages per-key relay connections.
@@ -87,11 +88,11 @@ func (m *KeyRelayManager) GetClient(ctx context.Context, pubkey, privateKey stri
 				urls = append(urls, url)
 			}
 		}
-		slog.Debug("using key-specific relays", "pubkey", pubkey[:16]+"...", "relays", urls)
+		slog.Debug("using key-specific relays", "pubkey", shorten.ID(pubkey), "relays", urls)
 	} else {
 		// No key-specific relays - use global relays as default
 		urls = m.globalRelays
-		slog.Debug("using global relays (no key-specific config)", "pubkey", pubkey[:16]+"...", "relays", urls)
+		slog.Debug("using global relays (no key-specific config)", "pubkey", shorten.ID(pubkey), "relays", urls)
 	}
 
 	client = &KeyRelayClient{
@@ -104,7 +105,7 @@ func (m *KeyRelayManager) GetClient(ctx context.Context, pubkey, privateKey stri
 		ready:             make(chan struct{}),
 	}
 	m.clients[pubkey] = client
-	slog.Info("created per-key relay client", "pubkey", pubkey[:16]+"...", "relays", len(urls))
+	slog.Info("created per-key relay client", "pubkey", shorten.ID(pubkey), "relays", len(urls))
 
 	go client.Connect(ctx)
 
@@ -119,7 +120,7 @@ func (m *KeyRelayManager) RemoveClient(pubkey string) {
 	if client, exists := m.clients[pubkey]; exists {
 		client.Disconnect()
 		delete(m.clients, pubkey)
-		slog.Info("removed per-key relay client", "pubkey", pubkey[:16]+"...")
+		slog.Info("removed per-key relay client", "pubkey", shorten.ID(pubkey))
 	}
 }
 
@@ -137,11 +138,11 @@ func (c *KeyRelayClient) Connect(ctx context.Context) {
 		}
 		relay, err := c.dialer.dial(ctx, url)
 		if err != nil {
-			slog.Warn("failed to connect per-key relay", "pubkey", c.pubkey[:16]+"...", "url", url, "error", err)
+			slog.Warn("failed to connect per-key relay", "pubkey", shorten.ID(c.pubkey), "url", url, "error", err)
 			continue
 		}
 		c.storeRelay(url, relay)
-		slog.Debug("per-key relay connected", "pubkey", c.pubkey[:16]+"...", "url", url)
+		slog.Debug("per-key relay connected", "pubkey", shorten.ID(c.pubkey), "url", url)
 		// Don't proactively auth - will auth reactively when publish fails with auth-required
 	}
 
@@ -195,7 +196,7 @@ func (c *KeyRelayClient) Disconnect() {
 	c.closed = true
 	for url, relay := range c.relays {
 		relay.Close()
-		slog.Debug("per-key relay disconnected", "pubkey", c.pubkey[:16]+"...", "url", url)
+		slog.Debug("per-key relay disconnected", "pubkey", shorten.ID(c.pubkey), "url", url)
 	}
 	c.relays = make(map[string]*nostr.Relay)
 }
@@ -257,7 +258,7 @@ func (c *KeyRelayClient) PublishToRelay(ctx context.Context, relayURL string, ev
 			return err
 		}
 		if relay = c.storeRelay(relayURL, dialed); relay == nil {
-			return fmt.Errorf("relay client for %s... was closed", c.pubkey[:16])
+			return fmt.Errorf("relay client for %s... was closed", shorten.To(c.pubkey, 16))
 		}
 		// Don't proactively auth - publishWithRetry handles auth-required errors
 	}
@@ -457,7 +458,7 @@ func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url strin
 	// First attempt without auth
 	sub, err := relay.Subscribe(ctx, filters)
 	if err != nil {
-		slog.Warn("initial subscribe failed", "pubkey", c.pubkey[:16]+"...", "url", url, "error", err)
+		slog.Warn("initial subscribe failed", "pubkey", shorten.ID(c.pubkey), "url", url, "error", err)
 		// Check if it's an auth-related error
 		if isAuthRequired(err) || isRestricted(err) {
 			sub = c.authAndRetrySubscribe(ctx, url, relay, filters)
@@ -470,7 +471,7 @@ func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url strin
 		}
 	}
 
-	slog.Info("subscribed", "pubkey", c.pubkey[:16]+"...", "url", url, "filters", filters)
+	slog.Info("subscribed", "pubkey", shorten.ID(c.pubkey), "url", url, "filters", filters)
 
 	// Monitor for immediate CLOSED (auth rejection) vs normal event flow
 	for {
@@ -480,13 +481,13 @@ func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url strin
 		case reason, ok := <-sub.ClosedReason:
 			if !ok {
 				// Channel closed without reason
-				slog.Warn("subscription closed (no reason)", "pubkey", c.pubkey[:16]+"...", "url", url)
+				slog.Warn("subscription closed (no reason)", "pubkey", shorten.ID(c.pubkey), "url", url)
 				c.mu.Lock()
 				delete(c.relays, url)
 				c.mu.Unlock()
 				return
 			}
-			slog.Info("subscription CLOSED received", "pubkey", c.pubkey[:16]+"...", "url", url, "reason", reason)
+			slog.Info("subscription CLOSED received", "pubkey", shorten.ID(c.pubkey), "url", url, "reason", reason)
 
 			// Check if it's an auth-related rejection
 			reasonLower := strings.ToLower(reason)
@@ -501,7 +502,7 @@ func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url strin
 					c.mu.Unlock()
 					return
 				}
-				slog.Info("subscribed after auth", "pubkey", c.pubkey[:16]+"...", "url", url)
+				slog.Info("subscribed after auth", "pubkey", shorten.ID(c.pubkey), "url", url)
 				// Continue the loop with new subscription
 				continue
 			}
@@ -514,7 +515,7 @@ func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url strin
 		case ev, ok := <-sub.Events:
 			if !ok {
 				// Events channel closed
-				slog.Warn("subscription events closed", "pubkey", c.pubkey[:16]+"...", "url", url)
+				slog.Warn("subscription events closed", "pubkey", shorten.ID(c.pubkey), "url", url)
 				c.mu.Lock()
 				delete(c.relays, url)
 				c.mu.Unlock()
@@ -528,14 +529,14 @@ func (c *KeyRelayClient) subscribeToRelayWithAuth(ctx context.Context, url strin
 // authAndRetrySubscribe authenticates and retries subscription
 func (c *KeyRelayClient) authAndRetrySubscribe(ctx context.Context, url string, relay *nostr.Relay, filters nostr.Filters) *nostr.Subscription {
 	if err := c.authenticateRelay(ctx, relay); err != nil {
-		slog.Warn("auth failed", "pubkey", c.pubkey[:16]+"...", "url", url, "error", err)
+		slog.Warn("auth failed", "pubkey", shorten.ID(c.pubkey), "url", url, "error", err)
 		return nil
 	}
-	slog.Info("authenticated", "pubkey", c.pubkey[:16]+"...", "url", url)
+	slog.Info("authenticated", "pubkey", shorten.ID(c.pubkey), "url", url)
 
 	sub, err := relay.Subscribe(ctx, filters)
 	if err != nil {
-		slog.Warn("subscribe failed after auth", "pubkey", c.pubkey[:16]+"...", "url", url, "error", err)
+		slog.Warn("subscribe failed after auth", "pubkey", shorten.ID(c.pubkey), "url", url, "error", err)
 		return nil
 	}
 	return sub
@@ -574,7 +575,7 @@ func (c *KeyRelayClient) reconnectAndSubscribe(ctx context.Context, filters nost
 		// Reconnect
 		dialed, err := c.dialer.dial(ctx, url)
 		if err != nil {
-			slog.Debug("reconnect failed", "pubkey", c.pubkey[:16]+"...", "url", url, "error", err)
+			slog.Debug("reconnect failed", "pubkey", shorten.ID(c.pubkey), "url", url, "error", err)
 			continue
 		}
 		relay := c.storeRelay(url, dialed)
@@ -582,7 +583,7 @@ func (c *KeyRelayClient) reconnectAndSubscribe(ctx context.Context, filters nost
 			return // client disconnected
 		}
 
-		slog.Info("reconnected relay", "pubkey", c.pubkey[:16]+"...", "url", url)
+		slog.Info("reconnected relay", "pubkey", shorten.ID(c.pubkey), "url", url)
 
 		// Authenticate and subscribe in goroutine
 		go c.subscribeToRelayWithAuth(ctx, url, relay, filters, handler)

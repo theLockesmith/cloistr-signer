@@ -8,6 +8,8 @@ import (
 	"os"
 	"sync"
 	"time"
+
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 )
 
 // EventType represents the type of audit event
@@ -342,7 +344,7 @@ func NewSignEvent(eventType EventType, clientPubkey, keyPubkey, method string, e
 		ActorType:   "client",
 		Target:      keyPubkey,
 		TargetType:  "key",
-		Action:      fmt.Sprintf("%s request for %s", method, keyPubkey[:16]+"..."),
+		Action:      fmt.Sprintf("%s request for %s", method, shorten.ID(keyPubkey)),
 		Details:     details,
 		Success:     success,
 		ErrorReason: errReason,

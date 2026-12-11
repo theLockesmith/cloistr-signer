@@ -12,8 +12,10 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-common/relayprefs"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nip05"
 	relay "git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nostr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -95,7 +97,7 @@ func (h *Handler) Start(ctx context.Context) error {
 
 	slog.Info("subscribing to admin DM commands",
 		"admin_count", len(h.config.Auth.AdminPubkeys),
-		"signer_pubkey", h.signerPubkey[:16]+"...",
+		"signer_pubkey", shorten.ID(h.signerPubkey),
 	)
 
 	go h.relayClient.SubscribeWithReconnect(ctx, filters, h.handleEvent)
@@ -155,7 +157,7 @@ func (h *Handler) handleEvent(event *nostr.Event) {
 
 	// Verify sender is an admin
 	if !h.isAdmin(event.PubKey) {
-		slog.Debug("ignoring DM from non-admin", "pubkey", event.PubKey[:16]+"...")
+		slog.Debug("ignoring DM from non-admin", "pubkey", shorten.ID(event.PubKey))
 		return
 	}
 
@@ -195,8 +197,8 @@ func (h *Handler) handleEvent(event *nostr.Event) {
 	}
 
 	slog.Info("received admin command",
-		"from", event.PubKey[:16]+"...",
-		"command", truncate(decrypted, 50),
+		"from", shorten.ID(event.PubKey),
+		"command", commandName(decrypted),
 	)
 
 	// Process command
@@ -205,6 +207,21 @@ func (h *Handler) handleEvent(event *nostr.Event) {
 
 	// Send response
 	h.sendDM(ctx, signerPubkey, privateKey, event.PubKey, response)
+}
+
+// commandName returns the name of the command in a message, for the log. Anything
+// that is not a known name is "unknown", so nothing else that was typed is logged.
+func commandName(message string) string {
+	fields := strings.Fields(message)
+	if len(fields) == 0 {
+		return "help"
+	}
+	switch cmd := strings.ToLower(fields[0]); cmd {
+	case "help", "?", "status", "get_keys", "keys", "list_keys", "get_key", "create_key", "delete_key",
+		"list_pending", "pending", "approve", "deny", "list_users", "users", "list_policies", "policies":
+		return cmd
+	}
+	return "unknown"
 }
 
 // processCommand parses and executes an admin command
@@ -349,7 +366,7 @@ func (h *Handler) cmdGetKeys(ctx context.Context) string {
 		sb.WriteString(fmt.Sprintf("• %s\n  ID: %s\n  Pubkey: %s\n  Created: %s\n\n",
 			key.Name,
 			key.ID,
-			key.Pubkey[:16]+"..."+key.Pubkey[len(key.Pubkey)-8:],
+			shorten.ID(key.Pubkey)+key.Pubkey[len(key.Pubkey)-8:],
 			key.CreatedAt.Format("2006-01-02 15:04"),
 		))
 	}
@@ -384,6 +401,9 @@ Permissions: %d clients authorized`,
 }
 
 func (h *Handler) cmdCreateKey(ctx context.Context, name string) string {
+	if nip05.IsReserved(name) {
+		return "Error creating key: " + nip05.ReservedNameError
+	}
 	if h.encryptor == nil {
 		slog.Error("admin create_key refused: no encryptor; a key is never stored unencrypted")
 		return "Error creating key: key encryption is not available"
@@ -419,7 +439,7 @@ func (h *Handler) cmdCreateKey(ctx context.Context, name string) string {
 	// Register with signer for immediate use
 	h.keyCreator.RegisterKey(pubkey, privateKey)
 
-	slog.Info("admin created key", "name", name, "pubkey", pubkey[:16]+"...")
+	slog.Info("admin created key", "name", name, "pubkey", shorten.ID(pubkey))
 
 	return fmt.Sprintf(`✅ Key Created
 
@@ -483,8 +503,8 @@ func (h *Handler) cmdListPending(ctx context.Context) string {
 			req.ID,
 			req.Method,
 			kindInfo,
-			req.ClientPubkey[:16]+"...",
-			req.KeyPubkey[:16]+"...",
+			shorten.ID(req.ClientPubkey),
+			shorten.ID(req.KeyPubkey),
 			req.ExpiresAt.Format("15:04:05"),
 		))
 	}
@@ -514,7 +534,7 @@ func (h *Handler) cmdApprove(ctx context.Context, requestID string) string {
 	return fmt.Sprintf("✅ Request approved: %s\nMethod: %s\nClient: %s",
 		requestID,
 		req.Method,
-		req.ClientPubkey[:16]+"...",
+		shorten.ID(req.ClientPubkey),
 	)
 }
 
@@ -538,7 +558,7 @@ func (h *Handler) cmdDeny(ctx context.Context, requestID string) string {
 	return fmt.Sprintf("❌ Request denied: %s\nMethod: %s\nClient: %s",
 		requestID,
 		req.Method,
-		req.ClientPubkey[:16]+"...",
+		shorten.ID(req.ClientPubkey),
 	)
 }
 
@@ -563,7 +583,7 @@ func (h *Handler) cmdListUsers(ctx context.Context) string {
 
 		sb.WriteString(fmt.Sprintf("• %s\n  ID: %s\n  Email: %s\n  MFA: %s\n  Created: %s\n\n",
 			user.Username,
-			user.ID[:16]+"...",
+			shorten.ID(user.ID),
 			user.Email,
 			mfaStatus,
 			user.CreatedAt.Format("2006-01-02"),
@@ -638,7 +658,7 @@ func (h *Handler) sendDM(ctx context.Context, signerPubkey, privateKey, recipien
 			// For DMs, publish to recipient's all relays (both read and write)
 			relaysToPublish = prefs.AllRelays()
 			slog.Debug("using recipient relay preferences",
-				"recipient", recipientPubkey[:16]+"...",
+				"recipient", shorten.ID(recipientPubkey),
 				"relays", relaysToPublish,
 				"source", prefs.Source,
 			)
@@ -651,7 +671,7 @@ func (h *Handler) sendDM(ctx context.Context, signerPubkey, privateKey, recipien
 		for _, relayURL := range relaysToPublish {
 			if err := h.relayClient.PublishToRelay(ctx, relayURL, &event); err != nil {
 				slog.Debug("failed to publish DM to recipient relay",
-					"recipient", recipientPubkey[:16]+"...",
+					"recipient", shorten.ID(recipientPubkey),
 					"relay", relayURL,
 					"error", err,
 				)
@@ -670,7 +690,7 @@ func (h *Handler) sendDM(ctx context.Context, signerPubkey, privateKey, recipien
 	}
 
 	slog.Debug("sent admin DM response",
-		"to", recipientPubkey[:16]+"...",
+		"to", shorten.ID(recipientPubkey),
 		"used_prefs", len(relaysToPublish) > 0 && published,
 	)
 }
@@ -700,13 +720,6 @@ func (h *Handler) isAdmin(pubkey string) bool {
 	return false
 }
 
-// truncate truncates a string to maxLen characters
-func truncate(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen] + "..."
-}
 
 // AdminResponse is returned when processing commands via HTTP
 type AdminResponse struct {

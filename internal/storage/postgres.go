@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"github.com/lib/pq"
 	"github.com/nbd-wtf/go-nostr"
 )
@@ -2105,7 +2106,7 @@ func (ps *PostgresStorage) ListPlatformUsers(ctx context.Context, limit, offset 
 	for _, user := range users {
 		services, err := ps.getUserServices(ctx, user.Pubkey)
 		if err != nil {
-			slog.Warn("failed to get user services", "pubkey", user.Pubkey[:16]+"...", "error", err)
+			slog.Warn("failed to get user services", "pubkey", shorten.ID(user.Pubkey), "error", err)
 			continue
 		}
 		user.Services = services
@@ -2293,7 +2294,7 @@ func (ps *PostgresStorage) backfillPlatformUsers(ctx context.Context) error {
 			slog.Warn("failed to update user pubkey", "user_id", userID, "error", err)
 			continue
 		}
-		slog.Info("derived pubkey for existing user", "user_id", userID, "pubkey", pubkey[:16]+"...")
+		slog.Info("derived pubkey for existing user", "user_id", userID, "pubkey", shorten.ID(pubkey))
 	}
 
 	// Ensure all users with pubkeys have platform records

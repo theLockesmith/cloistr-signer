@@ -38,6 +38,7 @@ import (
 	"github.com/bytemare/ecc"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/frost"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -237,7 +238,7 @@ func (h *Handler) handleFrostMigratePathA(w http.ResponseWriter, r *http.Request
 	slog.Info("frost migrate Path A completed",
 		"user_id", claims.UserID,
 		"key_id", keyID,
-		"pubkey", key.Pubkey[:16]+"...")
+		"pubkey", shorten.ID(key.Pubkey))
 
 	// Return the user share so the browser can immediately store it in
 	// IndexedDB under its password-derived KEK. If the browser somehow

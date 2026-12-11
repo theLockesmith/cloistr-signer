@@ -21,6 +21,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/bunker"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 )
 
 const (
@@ -185,7 +186,7 @@ func (c *Client) Connect(ctx context.Context, bunkerURI string, localPrivkey, lo
 			delete(c.connections, key)
 		}
 		c.connMu.Unlock()
-		slog.Info("upstream connection lost, will reconnect", "upstream", uri.SignerPubkey[:16]+"...")
+		slog.Info("upstream connection lost, will reconnect", "upstream", shorten.ID(uri.SignerPubkey))
 	}
 
 	// Store connection and params for reconnection
@@ -204,9 +205,9 @@ func (c *Client) Connect(ctx context.Context, bunkerURI string, localPrivkey, lo
 	})
 
 	slog.Info("connected to upstream signer",
-		"signer", uri.SignerPubkey[:16]+"...",
+		"signer", shorten.ID(uri.SignerPubkey),
 		"relay", conn.relay.URL,
-		"local_pubkey", localPubkey[:16]+"...",
+		"local_pubkey", shorten.ID(localPubkey),
 	)
 
 	// Send connect request if we have a secret
@@ -288,7 +289,7 @@ func (c *Client) reconnectIfNeeded() {
 
 	// Reconnect outside the lock
 	for _, params := range toReconnect {
-		slog.Info("attempting to reconnect to upstream signer", "bunker_uri", params.bunkerURI[:40]+"...")
+		slog.Info("attempting to reconnect to upstream signer", "bunker_uri", shorten.To(params.bunkerURI, 40)+"...")
 		_, err := c.Connect(c.ctx, params.bunkerURI, params.localPrivkey, params.localPubkey)
 		if err != nil {
 			slog.Warn("failed to reconnect to upstream signer", "error", err)
@@ -315,8 +316,8 @@ func (conn *UpstreamConnection) subscribeToResponses(ready chan<- struct{}) {
 	close(ready)
 
 	slog.Debug("subscription to upstream established",
-		"upstream", conn.URI.SignerPubkey[:16]+"...",
-		"local", conn.LocalPubkey[:16]+"...",
+		"upstream", shorten.ID(conn.URI.SignerPubkey),
+		"local", shorten.ID(conn.LocalPubkey),
 	)
 
 	// Use for-range to detect channel closure when relay disconnects
@@ -334,7 +335,7 @@ func (conn *UpstreamConnection) subscribeToResponses(ready chan<- struct{}) {
 	// Channel closed - relay disconnected silently
 	// Mark connection as disconnected so GetConnection will reconnect
 	slog.Warn("upstream relay subscription closed, connection lost",
-		"upstream", conn.URI.SignerPubkey[:16]+"...",
+		"upstream", shorten.ID(conn.URI.SignerPubkey),
 		"relay", conn.relay.URL,
 	)
 	conn.connected.Store(false)
@@ -498,7 +499,7 @@ func (conn *UpstreamConnection) SendRequest(ctx context.Context, method string, 
 	slog.Info("sent request to upstream",
 		"method", method,
 		"request_id", requestID,
-		"upstream", conn.URI.SignerPubkey[:16]+"...",
+		"upstream", shorten.ID(conn.URI.SignerPubkey),
 	)
 
 	// Wait for response

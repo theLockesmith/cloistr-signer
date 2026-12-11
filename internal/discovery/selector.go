@@ -3,6 +3,8 @@ package discovery
 import (
 	"context"
 	"log/slog"
+
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 )
 
 // RelayMode determines how relays are selected for a key
@@ -167,7 +169,7 @@ func truncatePubkey(pubkey string) string {
 		return ""
 	}
 	if len(pubkey) > 16 {
-		return pubkey[:16] + "..."
+		return shorten.ID(pubkey)
 	}
 	return pubkey
 }

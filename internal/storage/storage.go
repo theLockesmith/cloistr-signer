@@ -10,6 +10,7 @@ import (
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"github.com/nbd-wtf/go-nostr"
 )
 
@@ -1801,14 +1802,14 @@ func (m *MemoryStorage) UnlockUser(ctx context.Context, userID string) error {
 // EnsurePlatformUser is a no-op for in-memory storage (no platform DB)
 func (m *MemoryStorage) EnsurePlatformUser(ctx context.Context, pubkey string) error {
 	// In-memory storage doesn't have platform integration
-	slog.Debug("EnsurePlatformUser skipped (in-memory storage)", "pubkey", pubkey[:16]+"...")
+	slog.Debug("EnsurePlatformUser skipped (in-memory storage)", "pubkey", shorten.ID(pubkey))
 	return nil
 }
 
 // RemovePlatformUser is a no-op for in-memory storage (no platform DB)
 func (m *MemoryStorage) RemovePlatformUser(ctx context.Context, pubkey string) error {
 	// In-memory storage doesn't have platform integration
-	slog.Debug("RemovePlatformUser skipped (in-memory storage)", "pubkey", pubkey[:16]+"...")
+	slog.Debug("RemovePlatformUser skipped (in-memory storage)", "pubkey", shorten.ID(pubkey))
 	return nil
 }
 
@@ -1846,13 +1847,13 @@ func (m *MemoryStorage) GetPlatformUserAccess(ctx context.Context, pubkey string
 
 // GrantServiceAccess is a no-op for in-memory storage
 func (m *MemoryStorage) GrantServiceAccess(ctx context.Context, pubkey, serviceSlug string) error {
-	slog.Debug("GrantServiceAccess skipped (in-memory storage)", "pubkey", pubkey[:16]+"...", "service", serviceSlug)
+	slog.Debug("GrantServiceAccess skipped (in-memory storage)", "pubkey", shorten.ID(pubkey), "service", serviceSlug)
 	return nil
 }
 
 // RevokeServiceAccess is a no-op for in-memory storage
 func (m *MemoryStorage) RevokeServiceAccess(ctx context.Context, pubkey, serviceSlug string) error {
-	slog.Debug("RevokeServiceAccess skipped (in-memory storage)", "pubkey", pubkey[:16]+"...", "service", serviceSlug)
+	slog.Debug("RevokeServiceAccess skipped (in-memory storage)", "pubkey", shorten.ID(pubkey), "service", serviceSlug)
 	return nil
 }
 

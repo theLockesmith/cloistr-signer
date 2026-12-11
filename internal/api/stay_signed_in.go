@@ -18,6 +18,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/auth"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/crypto"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/seal"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
@@ -637,7 +638,7 @@ func newSealID() string {
 
 func shortPK(pk string) string {
 	if len(pk) > 16 {
-		return pk[:16] + "..."
+		return shorten.ID(pk)
 	}
 	return pk
 }

@@ -69,6 +69,26 @@ func TestHandleEvent_MalformedContent(t *testing.T) {
 	}
 }
 
+// An event is taken in only under its own ID.
+func TestHandleEvent_IDMustMatch(t *testing.T) {
+	s, _, _, pk := newKeyedSigner(t)
+	ev := &nostr.Event{Kind: KindNIP46Request, CreatedAt: nostr.Now(), Content: "x", Tags: nostr.Tags{{"p", pk}}}
+	if err := ev.Sign(nostr.GeneratePrivateKey()); err != nil {
+		t.Fatal(err)
+	}
+	real := ev.ID
+	ev.ID = strings.Repeat("ab", 32)
+	s.handleEventWithRelay(ev, "")
+	if len(s.seenEvents) != 0 {
+		t.Error("an event with another ID was taken in")
+	}
+	ev.ID = real
+	s.handleEventWithRelay(ev, "")
+	if _, seen := s.seenEvents[real]; !seen {
+		t.Error("the real event was dropped")
+	}
+}
+
 // Malformed ciphertext gets an error answer.
 func TestHandleRequest_MalformedCiphertext(t *testing.T) {
 	s, _, sk, pk := newKeyedSigner(t)

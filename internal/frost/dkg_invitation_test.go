@@ -62,15 +62,34 @@ func newDKGWithPeer(t *testing.T, peerIndex int) (*DistributedDKG, *dkgPeer, *mo
 
 func TestDKG_InvitationFromOutsideDoesNothing(t *testing.T) {
 	d, peer, client, store := newDKGWithPeer(t, 1)
-	peer.send(MsgTypeDKGInit, DKGInitPayload{
-		SessionID: "invited-session", Participants: []string{peer.pubkey, d.pubkey}, Threshold: 2, TotalShares: 2,
-		ExpiresAt: time.Now().Add(time.Hour).Unix(),
-	})
-	peer.takePart("invited-session")
+	for _, n := range []int{2, -1, 0, 1 << 40} {
+		peer.send(MsgTypeDKGInit, DKGInitPayload{
+			SessionID: "invited-session", Participants: []string{peer.pubkey, d.pubkey}, Threshold: n, TotalShares: 2,
+			ExpiresAt: time.Now().Add(time.Hour).Unix(),
+		})
+		peer.takePart("invited-session")
+		peer.send(MsgTypeDKGComplete, DKGCompletePayload{SessionID: "invited-session", Index: 1, GroupPubkey: "ab"})
+	}
 
 	keys, err := store.ListFrostKeys(context.Background())
 	if err != nil || len(keys) != 0 || len(d.ListSessions()) != 0 || len(client.sentMessages) != 0 {
 		t.Errorf("stored %d keys (%v), opened %d sessions, sent %d messages; want none", len(keys), err, len(d.ListSessions()), len(client.sentMessages))
+	}
+}
+
+func TestDKG_StartRefusesUnusableNumbers(t *testing.T) {
+	d, peer, _, _ := newDKGWithPeer(t, 2)
+	many := make([]string, 256)
+	for i := range many {
+		many[i] = d.pubkey
+	}
+	for _, c := range []struct {
+		participants []string
+		threshold    int
+	}{{[]string{d.pubkey, peer.pubkey}, -1}, {[]string{d.pubkey, peer.pubkey}, 0}, {[]string{d.pubkey, peer.pubkey}, 1 << 40}, {many, 2}} {
+		if _, err := d.InitiateSession(context.Background(), c.participants, c.threshold, "x"); err == nil {
+			t.Errorf("accepted threshold %d of %d", c.threshold, len(c.participants))
+		}
 	}
 }
 
@@ -112,5 +131,30 @@ func TestDKG_StartedHereCompletes(t *testing.T) {
 		if got := pubkeyToHex(group.Base().Multiply(secret).Encode()); got != key.Pubkey {
 			t.Fatalf("the shares make %s, stored key is %s", got, key.Pubkey)
 		}
+	}
+}
+
+// Only a participant may end a session or report its result.
+func TestDKG_AbortAndCompleteFromParticipantsOnly(t *testing.T) {
+	d, peer, _, _ := newDKGWithPeer(t, 2)
+	session, err := d.InitiateSession(context.Background(), []string{d.pubkey, peer.pubkey}, 2, "shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := 0
+	d.SetCallbacks(nil, func(string, string) { failed++ })
+	stranger := &dkgPeer{t: t, d: d, pubkey: "stranger"}
+
+	stranger.send(MsgTypeDKGAbort, DKGAbortPayload{SessionID: session.ID, Reason: "no"})
+	if session.Status == DKGStatusAborted || failed != 0 {
+		t.Fatal("a stranger ended the session")
+	}
+	session.GroupPubkey = "ab"
+	for _, p := range []*dkgPeer{stranger, peer} {
+		p.send(MsgTypeDKGComplete, DKGCompletePayload{SessionID: session.ID, Index: 2, GroupPubkey: "cd"})
+	}
+	peer.send(MsgTypeDKGAbort, DKGAbortPayload{SessionID: session.ID, Reason: "yes"})
+	if session.Status != DKGStatusAborted || failed != 1 {
+		t.Error("a participant could not end the session")
 	}
 }

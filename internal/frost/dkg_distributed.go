@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/bytemare/ecc"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nostr"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 )
 
 // DistributedDKG coordinates distributed key generation across multiple signers
@@ -106,6 +108,9 @@ func (d *DistributedDKG) handleDM(senderPubkey string, message *nostr.DMMessage)
 func (d *DistributedDKG) InitiateSession(ctx context.Context, participants []string, threshold int, keyName string) (*DKGSession, error) {
 	if threshold < 2 {
 		return nil, fmt.Errorf("threshold must be at least 2 for distributed DKG")
+	}
+	if len(participants) > 255 { // an index is encoded in one byte
+		return nil, errors.New("at most 255 participants")
 	}
 	if len(participants) < threshold {
 		return nil, fmt.Errorf("need at least %d participants for threshold %d", threshold, threshold)
@@ -221,7 +226,7 @@ func (d *DistributedDKG) handleDKGAccept(senderPubkey string, payload json.RawMe
 	acceptedCount := len(state.Accepted)
 	state.mu.Unlock()
 
-	slog.Info("participant accepted DKG", "session_id", accept.SessionID, "from", senderPubkey[:8], "accepted", acceptedCount, "total", state.Session.TotalShares)
+	slog.Info("participant accepted DKG", "session_id", accept.SessionID, "from", shorten.To(senderPubkey, 8), "accepted", acceptedCount, "total", state.Session.TotalShares)
 
 	// If all participants have accepted, start Round 1
 	if acceptedCount == state.Session.TotalShares && state.Session.Status == DKGStatusPending {
@@ -297,7 +302,7 @@ func (d *DistributedDKG) startRound1(ctx context.Context, sessionID string) {
 			continue
 		}
 		if err := d.nostrClient.SendEphemeralDM(ctx, d.privateKey, participant, msg); err != nil {
-			slog.Warn("failed to send commitment", "to", participant[:8], "error", err)
+			slog.Warn("failed to send commitment", "to", shorten.To(participant, 8), "error", err)
 		}
 	}
 
@@ -327,7 +332,7 @@ func (d *DistributedDKG) handleDKGCommit(senderPubkey string, payload json.RawMe
 		return
 	}
 	if state.Session.Participants[commit.Index-1] != senderPubkey {
-		slog.Warn("commitment index mismatch", "claimed", commit.Index, "sender", senderPubkey[:8])
+		slog.Warn("commitment index mismatch", "claimed", commit.Index, "sender", shorten.To(senderPubkey, 8))
 		return
 	}
 
@@ -602,7 +607,7 @@ func (d *DistributedDKG) finalizeDKG(ctx context.Context, sessionID string, mySh
 
 	frostKey := &FrostKey{
 		ID:                 frostKeyID,
-		Name:               fmt.Sprintf("DKG-%s", sessionID[:8]),
+		Name:               fmt.Sprintf("DKG-%s", shorten.To(sessionID, 8)),
 		Pubkey:             groupPubkeyHex,
 		Threshold:          state.Session.Threshold,
 		TotalShares:        state.Session.TotalShares,
@@ -671,7 +676,7 @@ func (d *DistributedDKG) finalizeDKG(ctx context.Context, sessionID string, mySh
 	state.Session.GroupPubkey = groupPubkeyHex
 	state.mu.Unlock()
 
-	slog.Info("DKG complete", "session_id", sessionID, "frost_key_id", frostKeyID, "group_pubkey", groupPubkeyHex[:16]+"...")
+	slog.Info("DKG complete", "session_id", sessionID, "frost_key_id", frostKeyID, "group_pubkey", shorten.ID(groupPubkeyHex))
 
 	// Send completion message
 	completePayload := &DKGCompletePayload{
@@ -702,7 +707,7 @@ func (d *DistributedDKG) finalizeDKG(ctx context.Context, sessionID string, mySh
 // handleDKGVerify processes verification result (currently unused as we verify inline)
 func (d *DistributedDKG) handleDKGVerify(senderPubkey string, payload json.RawMessage) {
 	// Verification is done inline during share processing
-	slog.Debug("received verify message", "from", senderPubkey[:8])
+	slog.Debug("received verify message", "from", shorten.To(senderPubkey, 8))
 }
 
 // handleDKGComplete processes completion notification
@@ -716,16 +721,16 @@ func (d *DistributedDKG) handleDKGComplete(senderPubkey string, payload json.Raw
 	state, exists := d.sessions[complete.SessionID]
 	d.mu.RUnlock()
 
-	if !exists {
+	if !exists || !slices.Contains(state.Session.Participants, senderPubkey) {
 		return
 	}
 
-	slog.Info("received DKG completion", "session_id", complete.SessionID, "from_index", complete.Index, "group_pubkey", complete.GroupPubkey[:16]+"...")
+	slog.Info("received DKG completion", "session_id", complete.SessionID, "from_index", complete.Index, "group_pubkey", shorten.ID(complete.GroupPubkey))
 
 	// Verify group pubkey matches ours
 	state.mu.Lock()
 	if state.Session.GroupPubkey != "" && state.Session.GroupPubkey != complete.GroupPubkey {
-		slog.Warn("group pubkey mismatch", "ours", state.Session.GroupPubkey[:16], "theirs", complete.GroupPubkey[:16])
+		slog.Warn("group pubkey mismatch", "ours", shorten.To(state.Session.GroupPubkey, 16), "theirs", shorten.To(complete.GroupPubkey, 16))
 	}
 	state.mu.Unlock()
 }
@@ -739,15 +744,17 @@ func (d *DistributedDKG) handleDKGAbort(senderPubkey string, payload json.RawMes
 
 	d.mu.Lock()
 	state, exists := d.sessions[abort.SessionID]
-	if exists {
-		state.Session.Status = DKGStatusAborted
-		state.Session.Error = abort.Reason
+	if !exists || !slices.Contains(state.Session.Participants, senderPubkey) {
+		d.mu.Unlock()
+		return
 	}
+	state.Session.Status = DKGStatusAborted
+	state.Session.Error = abort.Reason
 	d.mu.Unlock()
 
 	slog.Warn("DKG aborted", "session_id", abort.SessionID, "reason", abort.Reason)
 
-	if d.onSessionFailed != nil && exists {
+	if d.onSessionFailed != nil {
 		d.onSessionFailed(abort.SessionID, abort.Reason)
 	}
 }
