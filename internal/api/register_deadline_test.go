@@ -100,7 +100,11 @@ func TestRegister_HungVaultStillCreatesAccountAndAnswers(t *testing.T) {
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("status = %d, want 201; body %s", resp.StatusCode, body)
 	}
-	if took := time.Since(start); took > 5*time.Second {
+	// Without the limit, provisioning waits out the Vault client's own
+	// timeouts (12 s, one retry: about 24 s). The rest of registration (bcrypt
+	// and the passphrase KDF) takes several seconds under -race in CI, so the
+	// bound sits between the two.
+	if took := time.Since(start); took > 15*time.Second {
 		t.Errorf("reply took %v; the Vault provisioning limit was not applied", took)
 	}
 	registeredAccount(t, h, body)
