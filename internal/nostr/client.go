@@ -99,7 +99,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	defer c.mu.Unlock()
 
 	for _, url := range c.relayURLs {
-		relay, err := nostr.RelayConnect(ctx, url)
+		relay, err := relayConnect(ctx, url)
 		if err != nil {
 			slog.Warn("failed to connect to relay", "url", url, "error", err)
 			continue
@@ -397,7 +397,7 @@ func (c *Client) PublishToRelay(ctx context.Context, relayURL string, event *nos
 	if fresh {
 		// Dial a fresh temporary connection (cached one absent or dead).
 		var err error
-		relay, err = nostr.RelayConnect(ctx, relayURL)
+		relay, err = relayConnect(ctx, relayURL)
 		if err != nil {
 			return fmt.Errorf("failed to connect to relay %s: %w", relayURL, err)
 		}
@@ -411,7 +411,7 @@ func (c *Client) PublishToRelay(ctx context.Context, relayURL string, event *nos
 	// the ack would fail with "connection closed" and the login would time out.
 	if err != nil && !fresh && isConnectionClosed(err) {
 		slog.Info("cached relay connection closed, redialing", "url", relayURL)
-		if redial, derr := nostr.RelayConnect(ctx, relayURL); derr == nil {
+		if redial, derr := relayConnect(ctx, relayURL); derr == nil {
 			defer redial.Close()
 			relay = redial
 			fresh = true
@@ -612,7 +612,7 @@ func (c *Client) reconnectWithRelayInfoIfNeeded(ctx context.Context, filters nos
 
 	for _, url := range c.relayURLs {
 		if _, exists := c.relays[url]; !exists {
-			relay, err := nostr.RelayConnect(ctx, url)
+			relay, err := relayConnect(ctx, url)
 			if err != nil {
 				slog.Debug("reconnect failed", "url", url, "error", err)
 				continue
@@ -693,7 +693,7 @@ func (c *Client) reconnectIfNeeded(ctx context.Context) {
 
 	for _, url := range c.relayURLs {
 		if _, exists := c.relays[url]; !exists {
-			relay, err := nostr.RelayConnect(ctx, url)
+			relay, err := relayConnect(ctx, url)
 			if err != nil {
 				slog.Debug("reconnect failed", "url", url, "error", err)
 				continue

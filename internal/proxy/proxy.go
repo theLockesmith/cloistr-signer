@@ -20,6 +20,7 @@ import (
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/bunker"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/relayaddr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/safe"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 )
@@ -145,7 +146,11 @@ func (c *Client) Connect(ctx context.Context, bunkerURI string, localPrivkey, lo
 	// Connect to the first available relay
 	var lastErr error
 	for _, relayURL := range uri.Relays {
-		relay, err := nostr.RelayConnect(connCtx, relayURL)
+		if err := relayaddr.Allowed(relayURL); err != nil {
+			lastErr = err
+			continue
+		}
+		relay, err := nostr.RelayConnect(connCtx, relayURL, relayaddr.RelayOptions(relayURL)...)
 		if err != nil {
 			lastErr = err
 			slog.Warn("failed to connect to upstream relay", "relay", relayURL, "error", err)

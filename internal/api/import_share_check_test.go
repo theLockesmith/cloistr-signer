@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/frost"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
 
 // plainEncryptor stands in for the real one: these tests are about what is stored.
@@ -70,6 +71,66 @@ func TestImportFrostShare_MalformedStoresNothing(t *testing.T) {
 			}
 			if keys, err := store.ListFrostKeys(context.Background()); err != nil || len(keys) != 0 {
 				t.Errorf("%d threshold keys stored (%v), want none", len(keys), err)
+			}
+		})
+	}
+}
+
+// A share imported into a key that already exists must describe that key.
+func TestImportFrostShare_IntoExistingKeyMustMatchIt(t *testing.T) {
+	kg := frost.NewKeyGenerator(plainEncryptor{})
+	res, err := kg.GenerateKey(&frost.KeyGenConfig{Threshold: 2, TotalShares: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle := func(i int) frost.ShareBundle {
+		b, err := kg.CreateShareBundle(res.FrostKey, res.Shares[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.ShareData = hex.EncodeToString(res.SecretData[i])
+		return *b
+	}
+	for name, tamper := range map[string]func(stored *storage.FrostKey, second *frost.ShareBundle){
+		"matching":          func(*storage.FrostKey, *frost.ShareBundle) {},
+		"another threshold": func(_ *storage.FrostKey, b *frost.ShareBundle) { b.Threshold = 3 },
+		"another total":     func(k *storage.FrostKey, _ *frost.ShareBundle) { k.TotalShares = 4 },
+		"another verification": func(k *storage.FrostKey, _ *frost.ShareBundle) {
+			k.VerificationShares = append([]byte{0, 9}, k.VerificationShares[2:]...)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, store := frostEnabledHandler(t)
+			send := func(b frost.ShareBundle) *httptest.ResponseRecorder {
+				req := importRequest(t, b)
+				addAuthHeader(t, h, req)
+				rr := httptest.NewRecorder()
+				h.handleImportFrostShare(rr, req)
+				return rr
+			}
+			if rr := send(bundle(0)); rr.Code != http.StatusOK {
+				t.Fatalf("first import = %d %s", rr.Code, rr.Body.String())
+			}
+			keys, _ := store.ListFrostKeys(context.Background())
+			stored, err := store.GetFrostKey(context.Background(), keys[0].ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			second := bundle(1)
+			changed := *stored
+			tamper(&changed, &second)
+			if err := store.DeleteFrostKey(context.Background(), stored.ID); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.CreateFrostKey(context.Background(), &changed); err != nil {
+				t.Fatal(err)
+			}
+			want := http.StatusBadRequest
+			if name == "matching" {
+				want = http.StatusOK
+			}
+			if rr := send(second); rr.Code != want {
+				t.Errorf("second import = %d %s, want %d", rr.Code, rr.Body.String(), want)
 			}
 		})
 	}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/nbd-wtf/go-nostr"
 
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/relayaddr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 )
 
@@ -107,7 +108,11 @@ func (p *Publisher) PublishHandler(ctx context.Context, info *AppHandlerInfo) er
 	// Publish to each relay
 	for _, relayURL := range p.relays {
 		go func(url string) {
-			relay, err := nostr.RelayConnect(ctx, url)
+			if err := relayaddr.Allowed(url); err != nil {
+				slog.Warn("relay address not allowed for NIP-89", "relay", url)
+				return
+			}
+			relay, err := nostr.RelayConnect(ctx, url, relayaddr.RelayOptions(url)...)
 			if err != nil {
 				slog.Warn("failed to connect to relay for NIP-89", "relay", url, "error", err)
 				return

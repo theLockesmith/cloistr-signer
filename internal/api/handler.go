@@ -26,6 +26,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/logintime"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/nip05"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/ratelimit"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/relayaddr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/signer"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
@@ -906,6 +907,13 @@ func (h *Handler) handleCreateProxyKey(w http.ResponseWriter, r *http.Request, r
 		return
 	}
 
+	for _, relay := range uri.Relays {
+		if err := relayaddr.Allowed(relay); err != nil {
+			h.errorResponse(w, http.StatusBadRequest, "relay "+strconv.Quote(relay)+": "+err.Error())
+			return
+		}
+	}
+
 	// Only a remote upstream is supported. Every use is checked again.
 	if err := h.signer.RequireRemoteUpstream(r.Context(), uri.SignerPubkey); err != nil {
 		h.errorResponse(w, http.StatusForbidden, err.Error())
@@ -1103,6 +1111,12 @@ func (h *Handler) handleUpdateKey(w http.ResponseWriter, r *http.Request, id str
 		key.TorEgress = *req.TorEgress
 	}
 	if req.Relays != nil {
+		for _, relay := range req.Relays {
+			if err := relayaddr.Allowed(relay); err != nil {
+				h.errorResponse(w, http.StatusBadRequest, "relay "+strconv.Quote(relay)+": "+err.Error())
+				return
+			}
+		}
 		key.Relays = req.Relays
 	}
 
@@ -4287,6 +4301,10 @@ func (h *Handler) handleNostrConnect(w http.ResponseWriter, r *http.Request) {
 		h.errorResponse(w, http.StatusBadRequest, "invalid URI - missing relay")
 		return
 	}
+	if err := relayaddr.Allowed(relay); err != nil {
+		h.errorResponse(w, http.StatusBadRequest, "invalid URI - "+err.Error())
+		return
+	}
 
 	// Get the key
 	key, err := h.storage.GetKey(r.Context(), req.KeyID)
@@ -4505,6 +4523,10 @@ func (h *Handler) handleNostrConnectSession(w http.ResponseWriter, r *http.Reque
 	}
 	if relay == "" {
 		h.errorResponse(w, http.StatusBadRequest, "invalid URI — missing relay")
+		return
+	}
+	if err := relayaddr.Allowed(relay); err != nil {
+		h.errorResponse(w, http.StatusBadRequest, "invalid URI — "+err.Error())
 		return
 	}
 
@@ -5570,6 +5592,13 @@ func (h *Handler) handleImportFrostShare(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		frostKeyID = existingKey.ID
+		// The bundle was checked against itself; it must also describe this key.
+		if existingKey.Threshold != bundle.Threshold || existingKey.TotalShares != bundle.TotalShares ||
+			!bytes.Equal(existingKey.GroupPublicKey, checked.GroupPublicKey) ||
+			!bytes.Equal(existingKey.VerificationShares, checked.VerificationShares) {
+			h.errorResponse(w, http.StatusBadRequest, "share does not belong to this key")
+			return
+		}
 
 		// Check if share already exists
 		existingShare, err := h.storage.GetFrostShareByKeyAndIndex(r.Context(), frostKeyID, bundle.ShareIndex)

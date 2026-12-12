@@ -21,6 +21,7 @@ import (
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/config"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/discovery"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/logintime"
+	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/relayaddr"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/seal"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/shorten"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
@@ -1339,8 +1340,8 @@ func (h *Handler) handleAPIRelayCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate URL format
-	if !strings.HasPrefix(relayURL, "wss://") && !strings.HasPrefix(relayURL, "ws://") {
+	// Validate URL format; the address must also be one the signer may connect to.
+	if (!strings.HasPrefix(relayURL, "wss://") && !strings.HasPrefix(relayURL, "ws://")) || relayaddr.Allowed(relayURL) != nil {
 		json.NewEncoder(w).Encode(RelayCheckResponse{
 			URL:   relayURL,
 			Valid: false,
@@ -1418,7 +1419,9 @@ func (h *Handler) fetchNIP11(relayURL string) *NIP11Info {
 	httpURL := strings.Replace(relayURL, "wss://", "https://", 1)
 	httpURL = strings.Replace(httpURL, "ws://", "http://", 1)
 
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := *relayaddr.HTTPClient() // public addresses only, redirects checked
+	client.Timeout = 5 * time.Second
+	client.CheckRedirect = relayaddr.CheckRedirect
 	req, err := http.NewRequest("GET", httpURL, nil)
 	if err != nil {
 		return nil

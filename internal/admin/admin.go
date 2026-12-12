@@ -366,7 +366,7 @@ func (h *Handler) cmdGetKeys(ctx context.Context) string {
 		sb.WriteString(fmt.Sprintf("• %s\n  ID: %s\n  Pubkey: %s\n  Created: %s\n\n",
 			key.Name,
 			key.ID,
-			shorten.ID(key.Pubkey)+key.Pubkey[len(key.Pubkey)-8:],
+			shorten.ID(key.Pubkey)+shorten.Tail(key.Pubkey, 8),
 			key.CreatedAt.Format("2006-01-02 15:04"),
 		))
 	}

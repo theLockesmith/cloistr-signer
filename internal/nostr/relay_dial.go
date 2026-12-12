@@ -128,14 +128,14 @@ func newRelayDialer() *relayDialer {
 		retries:    defaultDial429Retries,
 		backoff:    defaultDial429Backoff,
 		maxBackoff: defaultDial429MaxDelay,
-		connect:    func(ctx context.Context, u string) (*nostr.Relay, error) { return nostr.RelayConnect(ctx, u) },
+		connect:    func(ctx context.Context, u string) (*nostr.Relay, error) { return relayConnect(ctx, u) },
 	}
 }
 
 // dial connects to relayURL. A nil dialer connects directly (unpaced).
 func (d *relayDialer) dial(ctx context.Context, relayURL string) (*nostr.Relay, error) {
 	if d == nil {
-		return nostr.RelayConnect(ctx, relayURL)
+		return relayConnect(ctx, relayURL)
 	}
 	urgent := isUrgentDial(ctx)
 	if !urgent {
