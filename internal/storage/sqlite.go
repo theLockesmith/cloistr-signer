@@ -2472,6 +2472,9 @@ func (ss *SQLiteStorage) CreateFrostShare(ctx context.Context, share *FrostShare
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		share.ID, share.FrostKeyID, share.ShareIndex, share.EncryptedShare, nullStr(share.HolderPubkey),
 		nullStr(share.HolderBunkerURI), boolToInt(share.IsLocal), share.PublicShare, formatTime(share.CreatedAt))
+	if err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		return ErrFrostShareExists
+	}
 	return err
 }
 
