@@ -635,6 +635,11 @@ func (s *Signer) handleEventWithRelay(event *nostr.Event, sourceRelay string) {
 
 	// Size first: everything after this (hashing the ID, dedup, claim, decrypt,
 	// parse) costs in proportion to the request.
+	if len(event.Tags) > maxRequestTags {
+		slog.Warn("event dropped: too many tags", "tags", len(event.Tags), "limit", maxRequestTags,
+			"from", shorten.ID(event.PubKey), "relay", sourceRelay)
+		return
+	}
 	if size := requestSize(event); size > maxRequestBytes {
 		slog.Warn("event dropped: request too large", "bytes", size, "limit", maxRequestBytes,
 			"from", shorten.ID(event.PubKey), "relay", sourceRelay)
@@ -1212,12 +1217,21 @@ const maxDTagBytes = 200
 // needs its own cap.
 const maxRequestBytes = 256 << 10
 
-// requestSize is the bytes an incoming request carries in content and tags.
+// maxRequestTags caps the tags on an incoming request. A NIP-46 request needs
+// only its p tag; 8 leaves room for clients that add a few more. Without a
+// count cap, hundreds of thousands of empty tags measure almost nothing below
+// yet are still hashed with the event.
+const maxRequestTags = 8
+
+// requestSize is the bytes an incoming request carries in content and tags,
+// counting each tag's brackets and comma and each value's quotes and comma, so
+// empty tags and values still cost what they cost on the wire.
 func requestSize(ev *nostr.Event) int {
 	n := len(ev.Content)
 	for _, tag := range ev.Tags {
+		n += 3
 		for _, v := range tag {
-			n += len(v)
+			n += len(v) + 3
 		}
 	}
 	return n
