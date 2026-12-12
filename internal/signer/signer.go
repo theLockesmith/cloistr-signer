@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"git.aegis-hq.xyz/coldforge/cloistr-common/relayprefs"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/audit"
@@ -632,6 +633,14 @@ func (s *Signer) handleEventWithRelay(event *nostr.Event, sourceRelay string) {
 		return
 	}
 
+	// Size first: everything after this (hashing the ID, dedup, claim, decrypt,
+	// parse) costs in proportion to the request.
+	if size := requestSize(event); size > maxRequestBytes {
+		slog.Warn("event dropped: request too large", "bytes", size, "limit", maxRequestBytes,
+			"from", shorten.ID(event.PubKey), "relay", sourceRelay)
+		return
+	}
+
 	// Duplicates and claims go by the ID, so it must belong to the content.
 	if !event.CheckID() {
 		slog.Warn("event dropped: its ID does not match its content", "relay", sourceRelay)
@@ -1062,7 +1071,11 @@ func (s *Signer) handleRequest(ctx context.Context, targetPubkey, privateKey, cl
 		var events []*audit.Event
 		withDTag := func(e *audit.Event, d string) *audit.Event {
 			if d != "" {
-				e.Details["d_tag"] = d
+				capped, cut := capDTag(d)
+				e.Details["d_tag"] = capped
+				if cut {
+					e.Details["d_tag_truncated"] = true
+				}
 			}
 			return e
 		}
@@ -1183,6 +1196,44 @@ func dTagOf(tags [][]string) string {
 		}
 	}
 	return ""
+}
+
+// maxDTagBytes caps the d tag kept in a sign record, in the log line and in
+// the retained record alike: the app supplies it, so without a cap one request
+// could make each record as large as the request itself.
+const maxDTagBytes = 200
+
+// maxRequestBytes caps an incoming NIP-46 request, content plus tags; a larger
+// one is dropped on arrival, before it is hashed, claimed, decrypted or parsed.
+// 256 KiB is about three times the largest NIP-44 request (NIP-44 caps the
+// plaintext at 64 KiB, about 87 KiB once encrypted), so it leaves room for a
+// large page signed over NIP-04, and stays under the 500 KB our own relay
+// accepts; outside relays may pass far larger events, which is why the signer
+// needs its own cap.
+const maxRequestBytes = 256 << 10
+
+// requestSize is the bytes an incoming request carries in content and tags.
+func requestSize(ev *nostr.Event) int {
+	n := len(ev.Content)
+	for _, tag := range ev.Tags {
+		for _, v := range tag {
+			n += len(v)
+		}
+	}
+	return n
+}
+
+// capDTag cuts d to at most maxDTagBytes on a character boundary and reports
+// whether it cut anything.
+func capDTag(d string) (string, bool) {
+	if len(d) <= maxDTagBytes {
+		return d, false
+	}
+	i := maxDTagBytes
+	for i > 0 && !utf8.RuneStart(d[i]) {
+		i--
+	}
+	return d[:i], true
 }
 
 // extractDTag is extractEventKind for the d tag: read from the request, for
