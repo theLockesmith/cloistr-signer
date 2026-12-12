@@ -5636,6 +5636,12 @@ func (h *Handler) handleImportFrostShare(w http.ResponseWriter, r *http.Request)
 
 	if newKey != nil {
 		if err := h.storage.CreateFrostKey(r.Context(), newKey); err != nil {
+			// A concurrent import of the same key got there first: the database
+			// keeps one key per pubkey, so this one is a conflict, not a failure.
+			if errors.Is(err, storage.ErrKeyExists) {
+				h.errorResponse(w, http.StatusConflict, "FROST key already exists")
+				return
+			}
 			slog.Error("failed to create FROST key", "error", err)
 			h.errorResponse(w, http.StatusInternalServerError, "failed to create FROST key")
 			return
@@ -5650,6 +5656,13 @@ func (h *Handler) handleImportFrostShare(w http.ResponseWriter, r *http.Request)
 			if err := h.storage.DeleteFrostKey(r.Context(), frostKeyID); err != nil {
 				slog.Error("failed to remove the FROST key created for that share", "error", err, "key_id", frostKeyID)
 			}
+		}
+		// The database keeps one share per key and index (UNIQUE frost_key_id,
+		// share_index): a concurrent import that passed the check above as well
+		// lands here, and is a conflict, not a failure.
+		if errors.Is(err, storage.ErrFrostShareExists) {
+			h.errorResponse(w, http.StatusConflict, "share already exists for this key and index")
+			return
 		}
 		h.errorResponse(w, http.StatusInternalServerError, "failed to store share")
 		return

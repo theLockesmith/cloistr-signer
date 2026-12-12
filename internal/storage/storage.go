@@ -2080,6 +2080,9 @@ func (m *MemoryStorage) SetSetting(ctx context.Context, key, value string) error
 
 var ErrFrostKeyNotFound = errors.New("frost key not found")
 var ErrFrostShareNotFound = errors.New("frost share not found")
+
+// ErrFrostShareExists: the key already holds a share at that index.
+var ErrFrostShareExists = errors.New("frost share already exists for this key and index")
 var ErrFrostUserShareNotFound = errors.New("frost user share not found")
 var ErrFrostUserShareExists = errors.New("frost user share already exists for this key")
 
@@ -2095,7 +2098,7 @@ func (m *MemoryStorage) CreateFrostKey(ctx context.Context, key *FrostKey) error
 		return errors.New("frost key already exists")
 	}
 	if _, exists := m.frostKeysByPubkey[key.Pubkey]; exists {
-		return errors.New("frost key with this pubkey already exists")
+		return ErrKeyExists
 	}
 
 	m.frostKeys[key.ID] = key
@@ -2177,7 +2180,7 @@ func (m *MemoryStorage) CreateFrostShare(ctx context.Context, share *FrostShare)
 	// Check if a share with this index already exists for this key
 	if shares, exists := m.frostSharesByKey[share.FrostKeyID]; exists {
 		if _, exists := shares[share.ShareIndex]; exists {
-			return errors.New("frost share with this index already exists for this key")
+			return ErrFrostShareExists
 		}
 	}
 

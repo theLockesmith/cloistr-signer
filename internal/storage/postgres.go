@@ -2492,7 +2492,7 @@ func (ps *PostgresStorage) CreateFrostShare(ctx context.Context, share *FrostSha
 		share.IsLocal, share.PublicShare, share.CreatedAt)
 	if err != nil {
 		if isDuplicateError(err) {
-			return ErrFrostShareNotFound // Share with this index already exists
+			return ErrFrostShareExists
 		}
 		return err
 	}
