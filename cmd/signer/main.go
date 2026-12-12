@@ -99,6 +99,10 @@ func main() {
 			noProxy = os.Getenv("no_proxy")
 		}
 		relayaddr.Use(relayaddr.NewPolicy(own, noProxy))
+		// Process-wide: every caller of http.DefaultClient (or http.Get and
+		// friends) from here on inherits this check, and has redirects to
+		// private, internal or plain-http addresses refused. Code that needs
+		// such a redirect must use its own http.Client.
 		http.DefaultClient.CheckRedirect = relayaddr.CheckRedirect
 	}
 

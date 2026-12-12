@@ -3,7 +3,7 @@ module git.aegis-hq.xyz/coldforge/cloistr-signer
 go 1.26.6
 
 require (
-	git.aegis-hq.xyz/coldforge/cloistr-common v0.6.2
+	git.aegis-hq.xyz/coldforge/cloistr-common v0.6.3
 	github.com/alicebob/miniredis/v2 v2.40.0
 	github.com/btcsuite/btcd/btcec/v2 v2.5.0
 	github.com/btcsuite/btcd/btcutil v1.2.0
@@ -82,4 +82,4 @@ require (
 	modernc.org/memory v1.12.1 // indirect
 )
 
-replace github.com/nbd-wtf/go-nostr => git.aegis-hq.xyz/coldforge/go-nostr v0.52.3-cloistr.4
+replace github.com/nbd-wtf/go-nostr => git.aegis-hq.xyz/coldforge/go-nostr v0.52.3-cloistr.5
