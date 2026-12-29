@@ -6,6 +6,8 @@ import { useFrostCosignListener } from '../hooks/useFrostCosignListener';
 import { FrostCosignApprovalModal } from './FrostCosignApprovalModal';
 import { useQuery } from '@tanstack/react-query';
 import apiClient from '../api/client';
+import { pageTitle } from '../lib/pageTitle';
+import { useEffect } from 'react';
 
 /**
  * Navigation links for the signer
@@ -25,6 +27,10 @@ const NAV_LINKS = [
 export function Layout() {
   const location = useLocation();
   const { isAuthenticated, user, logout, showLoginModal, hideLoginModal, loginModalOpen, loginWithSession, farewell } = useSignerAuth();
+
+  useEffect(() => {
+    document.title = pageTitle(location.pathname, isAuthenticated);
+  }, [location.pathname, isAuthenticated]);
 
   // FROST cosign listener - runs whenever the user is logged in and has
   // at least one FROST key with a locally stored share. Collects
