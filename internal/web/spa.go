@@ -93,6 +93,7 @@ func (h *SPAHandler) serveIndex(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	setCSP(w)
 	http.ServeContent(w, r, "index.html", stat.ModTime(), f.(http.File))
 }
 
@@ -102,6 +103,7 @@ func (h *SPAHandler) setContentType(w http.ResponseWriter, path string) {
 	switch ext {
 	case ".html":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		setCSP(w)
 	case ".css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	case ".js":
