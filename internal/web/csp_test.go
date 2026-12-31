@@ -39,7 +39,7 @@ func TestContentSecurityPolicyHeader(t *testing.T) {
 			for _, path := range []string{"/", "/apps", "/index.html"} {
 				h := get(path)
 				got := h.Get(tc.want)
-				if !strings.Contains(got, "script-src 'self';") || !strings.Contains(got, "frame-ancestors 'none'") {
+				if !strings.Contains(got, "script-src 'self' 'wasm-unsafe-eval';") || !strings.Contains(got, "frame-ancestors 'none'") {
 					t.Errorf("GET %s: %s = %q", path, tc.want, got)
 				}
 				if v := h.Get(tc.other); v != "" {
