@@ -52,3 +52,19 @@ func TestContentSecurityPolicyHeader(t *testing.T) {
 		})
 	}
 }
+
+// The FROST module is WebAssembly, so the policy must let the browser compile
+// it, and must not open the door to eval or inline scripts for that.
+func TestContentSecurityPolicyScripts(t *testing.T) {
+	for _, directive := range strings.Split(contentSecurityPolicy, ";") {
+		fields := strings.Fields(directive)
+		if len(fields) == 0 || fields[0] != "script-src" {
+			continue
+		}
+		if got, want := strings.Join(fields[1:], " "), "'self' 'wasm-unsafe-eval'"; got != want {
+			t.Fatalf("script-src = %q, want %q", got, want)
+		}
+		return
+	}
+	t.Fatal("the policy has no script-src")
+}

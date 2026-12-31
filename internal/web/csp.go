@@ -14,7 +14,11 @@ const (
 // signer's own address, and lets no site show them in a frame. Pictures and
 // connections stay open to any https/wss address: app icons, avatars and the
 // relays a person chose can be anywhere.
-const contentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' https: wss:; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+//
+// 'wasm-unsafe-eval' lets the browser compile WebAssembly, and nothing else:
+// eval stays refused. The FROST signing module is WebAssembly; without it the
+// browser refuses the module as soon as the policy is enforced.
+const contentSecurityPolicy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; font-src 'self' data:; connect-src 'self' https: wss:; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
 // cspHeaderName is the header the policy is sent under. CLOISTR_CSP_HEADER must
 // be exactly Content-Security-Policy to enforce it. Anything else, unset
