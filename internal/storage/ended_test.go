@@ -74,13 +74,13 @@ func TestSessionsEnded(t *testing.T) {
 			if must(err); n != 0 {
 				t.Errorf("%d records went too early", n)
 			}
-			want2or4 := 4 // two keys, and the derived key of each of two accounts
+			kept := 3 // two keys, and the derived key of the account
 			if name == "sqlite" {
-				want2or4 = 2
+				kept = 2
 			}
 			n, err = s.ForgetEndedAccounts(ctx, time.Now().Add(EndedAccountKept+time.Hour))
-			if must(err); n != want2or4 {
-				t.Errorf("%d records went, want %d", n, want2or4)
+			if must(err); n != kept {
+				t.Errorf("%d records went, want %d", n, kept)
 			}
 			want("afterwards", threshold, false, false)
 		})
