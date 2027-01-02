@@ -109,6 +109,7 @@ func (ss *SQLiteStorage) initSchema() error {
 		backup_codes TEXT,  -- JSON array
 		backup_codes_used INTEGER DEFAULT 0,
 		mfa_last_step INTEGER DEFAULT 0,
+		sessions_ended_at TEXT,
 		failed_login_attempts INTEGER DEFAULT 0,
 		locked_until TEXT,
 		created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -300,6 +301,13 @@ func (ss *SQLiteStorage) initSchema() error {
 	CREATE INDEX IF NOT EXISTS idx_bunker_secrets_secret ON signer_bunker_secrets(secret);
 
 	-- Settings
+	-- What outlives a deleted account: a keyed hash of each of its keys and the time, so
+	-- that other apps end their sign-ins (SessionsEnded). Removed by itself.
+	CREATE TABLE IF NOT EXISTS signer_ended_accounts (
+		pubkey_hash TEXT PRIMARY KEY,
+		ended_at BIGINT NOT NULL
+	);
+
 	CREATE TABLE IF NOT EXISTS signer_settings (
 		key TEXT PRIMARY KEY,
 		value TEXT NOT NULL,
@@ -2010,6 +2018,24 @@ func (ss *SQLiteStorage) RecordSignOut(ctx context.Context, userID string) error
 	return ss.updateUserRow(ctx, `UPDATE signer_web_accounts SET signed_out_at = ? WHERE id = ?`, formatTime(time.Now()), userID)
 }
 
+func (ss *SQLiteStorage) RecordSessionsEnded(ctx context.Context, userID string) error {
+	return ss.updateUserRow(ctx, `UPDATE signer_web_accounts SET sessions_ended_at = ? WHERE id = ?`, formatTime(time.Now()), userID)
+}
+
+func (ss *SQLiteStorage) SessionsEnded(ctx context.Context, pubkey string) (at, deletedAt time.Time, err error) {
+	var last sql.NullString
+	var accounts int
+	// Accounts here have no column for the derived key, so it is not counted.
+	if err := ss.db.QueryRowContext(ctx, `SELECT COUNT(*), MAX(sessions_ended_at) FROM signer_web_accounts WHERE id IN `+ownersOf("?1"), pubkey).Scan(&accounts, &last); err != nil {
+		return at, deletedAt, err
+	}
+	return sessionsEnded(ctx, ss.db, ss.secrets, "?1", pubkey, accounts, parseTime(last.String))
+}
+
+func (ss *SQLiteStorage) ForgetEndedAccounts(ctx context.Context, now time.Time) (int, error) {
+	return forgetEndedAccounts(ctx, ss.db, "?1", now)
+}
+
 func (ss *SQLiteStorage) SignOuts(ctx context.Context, since time.Time) (map[string]time.Time, error) {
 	rows, err := ss.db.QueryContext(ctx, `SELECT id, signed_out_at FROM signer_web_accounts WHERE signed_out_at IS NOT NULL`)
 	if err != nil {
@@ -2041,12 +2067,12 @@ func (ss *SQLiteStorage) updateUserRow(ctx context.Context, query string, args .
 }
 
 func (ss *SQLiteStorage) DeleteUser(ctx context.Context, id string) error {
-	_, err := deleteUserTx(ctx, ss.db, id, "?1", "signer_nip46_sessions", true)
+	_, err := deleteUserTx(ctx, ss.db, ss.secrets, id, "", "?1", "signer_nip46_sessions", true)
 	return err
 }
 
 func (ss *SQLiteStorage) CheckDeleteUser(ctx context.Context, id string) error {
-	_, err := deleteUserTx(ctx, ss.db, id, "?1", "signer_nip46_sessions", false)
+	_, err := deleteUserTx(ctx, ss.db, ss.secrets, id, "", "?1", "signer_nip46_sessions", false)
 	return err
 }
 

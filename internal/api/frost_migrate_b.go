@@ -132,15 +132,7 @@ func verifyImportProof(ev *nostr.Event, pubkey, sessionID string) bool {
 	if ev == nil || ev.Kind != nostr.KindHTTPAuth || ev.PubKey != pubkey {
 		return false
 	}
-	has := func(name, value string) bool {
-		for _, t := range ev.Tags {
-			if len(t) >= 2 && t[0] == name && t[1] == value {
-				return true
-			}
-		}
-		return false
-	}
-	if !has("challenge", sessionID) || !has("action", importProofAction) {
+	if !hasTag(ev, "challenge", sessionID) || !hasTag(ev, "action", importProofAction) {
 		return false
 	}
 	ok, err := ev.CheckSignature()

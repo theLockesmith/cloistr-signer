@@ -358,6 +358,7 @@ Implemented 3-round Pedersen DKG over Nostr ephemeral DMs (kind 24133):
 - [x] **Distributed signing** - RemoteSigner coordinates partial signatures via Nostr DMs
 - [x] **Connect FROST to signer chaining** - Proxy keys can point to FROST keys
 - [x] **Share import/export API** - `/api/v1/frost/shares` and `/api/v1/frost/keys/{id}/export/{index}`
+  - Importing a share of a key that is not on this signer yet needs `proof`: an event of kind 27235 signed by that key within the last 5 minutes, with tags `["action", "frost-share-import"]` and `["user", "<user id of who imports>"]`. Whoever hands a share to somebody else signs it for them. Further shares of your own key need none.
 - [x] **Web UI for FROST key management** - `/frost` page with create, view, export, import
 - [ ] Share rotation workflows
 - [ ] Distributed DKG initiation from Web UI

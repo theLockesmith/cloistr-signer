@@ -644,6 +644,18 @@ type Storage interface {
 	// RecordSignOut notes that userID signed out everywhere just now, and SignOuts
 	// returns when each user last did, if after since. Every replica reads them.
 	RecordSignOut(ctx context.Context, userID string) error
+	// RecordSessionsEnded notes that all sign-ins of userID were ended on purpose: signed
+	// out everywhere, password changed, account recovered. Not when the last one is
+	// merely gone, as RecordSignOut does: other apps end their sign-ins by this.
+	RecordSessionsEnded(ctx context.Context, userID string) error
+	// SessionsEnded tells when every sign-in of the person with this signing key last
+	// ended (signed out everywhere, password changed, account deleted), zero if never
+	// that we know, and when the account was deleted, zero unless it was and nobody here
+	// holds the key now. Counted are the signing keys known to be the person's, and the
+	// derived key by which the apps know an account without one.
+	SessionsEnded(ctx context.Context, pubkey string) (at, deletedAt time.Time, err error)
+	// ForgetEndedAccounts removes what is left of accounts deleted EndedAccountKept ago.
+	ForgetEndedAccounts(ctx context.Context, now time.Time) (int, error)
 	SignOuts(ctx context.Context, since time.Time) (map[string]time.Time, error)
 	// DeleteUser deletes the account with all its keys, threshold keys included:
 	// everything or, on an error, nothing. CheckDeleteUser tells whether it would
@@ -855,6 +867,8 @@ func New(cfg config.StorageConfig) (Storage, error) {
 type MemoryStorage struct {
 	mu                 sync.RWMutex
 	mfaSteps           map[string]int64 // user ID -> time step of the last accepted TOTP code
+	sessionsEnded      map[string]time.Time // user ID -> see RecordSessionsEnded
+	endedAccounts      map[string]time.Time // signing key -> when its account was deleted
 	keys               map[string]*Key
 	keysByPubkey       map[string]*Key
 	keysByName         map[string]*Key
@@ -1767,15 +1781,27 @@ func (m *MemoryStorage) DeleteUser(ctx context.Context, id string) error {
 	}
 
 	gone := map[string]bool{} // ids and pubkeys of the keys
+	if m.endedAccounts == nil {
+		m.endedAccounts = map[string]time.Time{}
+	}
+	derived, err := m.DeriveUserPubkey(ctx, id)
+	if err != nil {
+		return err
+	}
+	m.endedAccounts[derived] = time.Now()
 	for _, k := range m.frostKeys {
 		if k.OwnerID == id {
 			gone[k.ID], gone[k.Pubkey] = true, true
+			if frostKeyProven(k) {
+				m.endedAccounts[k.Pubkey] = time.Now()
+			}
 			_ = m.deleteFrostKeyLocked(k.ID)
 		}
 	}
 	for _, k := range m.keys {
 		if k.OwnerID == id {
 			gone[k.ID], gone[k.Pubkey] = true, true
+			m.endedAccounts[k.Pubkey] = time.Now()
 			_ = m.deleteKeyLocked(k.ID)
 		}
 	}
@@ -1887,6 +1913,63 @@ func (m *MemoryStorage) RecordSignOut(ctx context.Context, userID string) error 
 	}
 	m.signOuts[userID] = time.Now()
 	return nil
+}
+
+func (m *MemoryStorage) RecordSessionsEnded(_ context.Context, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.users[userID] == nil {
+		return ErrUserNotFound
+	}
+	if m.sessionsEnded == nil {
+		m.sessionsEnded = map[string]time.Time{}
+	}
+	m.sessionsEnded[userID] = time.Now()
+	return nil
+}
+
+func (m *MemoryStorage) SessionsEnded(ctx context.Context, pubkey string) (at, deletedAt time.Time, err error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	owners := map[string]bool{}
+	for _, k := range m.keys {
+		owners[k.OwnerID] = owners[k.OwnerID] || k.Pubkey == pubkey
+	}
+	for _, k := range m.frostKeys {
+		owners[k.OwnerID] = owners[k.OwnerID] || k.Pubkey == pubkey && frostKeyProven(k)
+	}
+	current := false
+	for id, owns := range owners {
+		if owns && m.users[id] != nil {
+			current = true
+			at = latest(at, m.sessionsEnded[id])
+		}
+	}
+	for id, u := range m.users {
+		if u.Pubkey != pubkey {
+			continue // the field only finds the account, it proves nothing
+		}
+		if derived, err := m.DeriveUserPubkey(ctx, id); err != nil {
+			return at, deletedAt, err
+		} else if derived == pubkey {
+			current = true
+			at = latest(at, m.sessionsEnded[id])
+		}
+	}
+	gone := m.endedAccounts[pubkey]
+	at = latest(at, gone)
+	if current {
+		gone = time.Time{}
+	}
+	return at, gone, nil
+}
+
+func (m *MemoryStorage) ForgetEndedAccounts(_ context.Context, now time.Time) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	before := len(m.endedAccounts)
+	maps.DeleteFunc(m.endedAccounts, func(_ string, at time.Time) bool { return !at.After(now.Add(-EndedAccountKept)) })
+	return before - len(m.endedAccounts), nil
 }
 
 func (m *MemoryStorage) SignOuts(ctx context.Context, since time.Time) (map[string]time.Time, error) {
@@ -3028,12 +3111,17 @@ const RecoveryOptOutPrefix = "recovery_nsec_disabled:"
 // whether the account was there. With commit false it only proves that the
 // deletion works. ph is the placeholder of the database, in
 // a form that may repeat; sessionsTable is where it keeps the apps' sessions.
-func deleteUserTx(ctx context.Context, db *sql.DB, id, ph, sessionsTable string, commit bool) (found bool, err error) {
+func deleteUserTx(ctx context.Context, db *sql.DB, enc *crypto.Encryptor, id, derived, ph, sessionsTable string, commit bool) (found bool, err error) {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	// In the same transaction: a deletion without the record would leave the person's
+	// sign-ins in other apps open, and nobody could tell afterwards.
+	if err := recordEndedAccount(ctx, tx, enc, id, derived, ph); err != nil {
+		return false, err
+	}
 	// What names a key without a foreign key goes before the keys: some of it
 	// holds the key's id, some its pubkey.
 	owned := `(SELECT id FROM signer_keys WHERE owner_id = ` + ph + ` UNION SELECT pubkey FROM signer_keys WHERE owner_id = ` + ph +

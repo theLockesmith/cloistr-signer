@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nbd-wtf/go-nostr"
+
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/frost"
 	"git.aegis-hq.xyz/coldforge/cloistr-signer/internal/storage"
 )
@@ -39,7 +41,15 @@ func frostEnabledHandler(t *testing.T) (*Handler, *storage.MemoryStorage) {
 
 func importRequest(t *testing.T, b frost.ShareBundle) *http.Request {
 	t.Helper()
-	body, err := json.Marshal(b)
+	return importRequestWith(t, b, shareProof(t, b, testUserID, nil))
+}
+
+func importRequestWith(t *testing.T, b frost.ShareBundle, proof *nostr.Event) *http.Request {
+	t.Helper()
+	body, err := json.Marshal(struct {
+		frost.ShareBundle
+		Proof *nostr.Event `json:"proof,omitempty"`
+	}{b, proof})
 	if err != nil {
 		t.Fatalf("marshal bundle: %v", err)
 	}

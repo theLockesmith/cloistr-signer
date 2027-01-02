@@ -107,6 +107,30 @@ For quick start and essential info, see [CLAUDE.md](../CLAUDE.md).
 
 ---
 
+### Other apps: have a person's sign-ins ended?
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `SIGNER_APP_SECRETS_FILE` | File with `app:secret,app:secret`, read again every 15 s | - |
+| `SIGNER_APP_SECRETS` | The same as a value, read at the start only | - |
+| `SIGNER_APP_PORT` | Port that serves only this question; closed unless one of the two above is set | `7779` |
+
+Secrets have at least 32 characters and no white space; an app may have two at a time. A
+file that is missing or wrong leaves the list before in force.
+
+`GET /internal/v1/sessions-ended?pubkey=<64 hex>` with `Authorization: Bearer <secret>`
+answers `{"pubkey", "ended_before", "account_deleted", "deleted_at"}`, times in Unix seconds
+or null. Sign-ins made before `ended_before` are over. Any status but 200 means "cannot
+tell", never "ended". A deleted account is remembered for 31 days.
+
+Known limits:
+- Somebody who signs in to an app through a proxy key is not told to that app: it knows them
+  by the key of the remote signer, and that key is not held here.
+- The same for an imported threshold share, which may be only a part of somebody else's key.
+- Signing out on one device is not told, only everywhere.
+- With SQLite, an account without any signing key is not told: the key derived for it is not
+  stored there. With PostgreSQL it is.
+
 ## Prometheus Metrics
 
 | Metric | Type | Description |

@@ -459,6 +459,11 @@ func main() {
 				if err := store.CleanExpiredBunkerSecrets(cleanupCtx); err != nil {
 					slog.Warn("cleanup expired bunker secrets failed", "error", err)
 				}
+				if n, err := store.ForgetEndedAccounts(cleanupCtx, time.Now()); err != nil {
+					slog.Warn("removing old records of deleted accounts failed", "error", err)
+				} else if n > 0 {
+					slog.Info("removed old records of deleted accounts", "count", n)
+				}
 				// Recovery challenges are retained past expiry so a replay is
 				// rejected as spent rather than looking like an unknown nonce;
 				// the sweep drops them once that no longer matters (24h).
@@ -471,6 +476,22 @@ func main() {
 			}
 		}
 	}()
+
+	// The other apps ask here whether sign-ins have ended.
+	var appServer *http.Server
+	switch {
+	case cfg.AppSecretsFile != "":
+		// Not a reason to refuse the start: until there is a list the apps hear
+		// "cannot tell", and nobody is signed out by that.
+		go apiHandler.WatchAppSecrets(ctx, cfg.AppSecretsFile)
+		appServer = innerServer(cfg.AppPort, apiHandler.AppHandler())
+	case cfg.AppSecrets != "":
+		if err := apiHandler.SetAppSecrets(cfg.AppSecrets); err != nil {
+			slog.Error("refusing to start", "error", err)
+			os.Exit(1)
+		}
+		appServer = innerServer(cfg.AppPort, apiHandler.AppHandler())
+	}
 
 	// Secrets stored before they were sealed: a replica of the release before this
 	// one may still write some while it is being replaced, so the pass runs again
@@ -532,18 +553,8 @@ func main() {
 			refreshCtx, stopRefresh := context.WithCancel(ctx)
 			stopKeyLocationRefresh = stopRefresh
 			go reg.Run(refreshCtx, nip46Signer.LoadedKeyPubkeys)
-			forwardServer = &http.Server{
-				Addr:         ":" + cfg.ForwardPort,
-				Handler:      apiHandler.ForwardHandler(),
-				ReadTimeout:  10 * time.Second,
-				WriteTimeout: 15 * time.Second,
-			}
-			go func() {
-				slog.Info("cross-replica forwarding enabled", "self", self)
-				if err := forwardServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-					slog.Error("forward listener error", "error", err)
-				}
-			}()
+			forwardServer = innerServer(cfg.ForwardPort, apiHandler.ForwardHandler())
+			slog.Info("cross-replica forwarding enabled", "self", self)
 		}
 	} else {
 		slog.Info("cross-replica forwarding disabled (needs SIGNER_FORWARD_SECRET and CACHE_URL)")
@@ -600,6 +611,15 @@ func main() {
 			defer closing.Done()
 			if err := forwardServer.Shutdown(shutdownCtx); err != nil {
 				slog.Error("forward server shutdown error", "error", err)
+			}
+		}()
+	}
+	if appServer != nil {
+		closing.Add(1)
+		go func() {
+			defer closing.Done()
+			if err := appServer.Shutdown(shutdownCtx); err != nil {
+				slog.Error("app server shutdown error", "error", err)
 			}
 		}()
 	}
@@ -802,4 +822,20 @@ func configureStaySignedIn(h *api.Handler, cfg *config.Config, vaultClient *vaul
 	} else {
 		slog.Info("stay signed in: sealer none (session-only; split sealing available)", "split", ss.Split)
 	}
+}
+
+// innerServer serves a port that only the cluster reaches.
+func innerServer(port string, handler http.Handler) *http.Server {
+	srv := &http.Server{
+		Addr:         ":" + port,
+		Handler:      handler,
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 15 * time.Second,
+	}
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			slog.Error("inner listener error", "port", port, "error", err)
+		}
+	}()
+	return srv
 }

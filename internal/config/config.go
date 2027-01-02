@@ -35,6 +35,13 @@ type Config struct {
 	// unless ForwardSecret is set (>= 32 bytes, same on every replica) and
 	// CacheURL is set (the key-location registry lives in Dragonfly).
 	ForwardSecret string `yaml:"-"` // SIGNER_FORWARD_SECRET
+	// AppSecrets lets other apps ask on AppPort whether a person's sign-ins have ended:
+	// "app:secret,app:secret". From AppSecretsFile (SIGNER_APP_SECRETS_FILE), which is
+	// read again when it changes, or else from SIGNER_APP_SECRETS, read at the start.
+	// Neither set: nobody may ask, and AppPort stays closed.
+	AppSecrets     string `yaml:"-"`
+	AppSecretsFile string `yaml:"-"`
+	AppPort        string `yaml:"-"` // SIGNER_APP_PORT, inside the cluster only (default 7779)
 	// DistributedFrost turns on threshold key generation and signing together with
 	// other signers (DISTRIBUTED_FROST_ENABLED). Off by default.
 	DistributedFrost bool   `yaml:"distributed_frost"`
@@ -449,6 +456,9 @@ func Load() (*Config, error) {
 		cfg.CacheURL = cacheURL
 	}
 	cfg.ForwardSecret = os.Getenv("SIGNER_FORWARD_SECRET")
+	cfg.AppSecrets = os.Getenv("SIGNER_APP_SECRETS")
+	cfg.AppSecretsFile = os.Getenv("SIGNER_APP_SECRETS_FILE")
+	cfg.AppPort = getEnv("SIGNER_APP_PORT", "7779")
 	if v := os.Getenv("DISTRIBUTED_FROST_ENABLED"); v != "" {
 		enabled, err := strconv.ParseBool(v)
 		if err != nil {

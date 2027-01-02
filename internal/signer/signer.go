@@ -1536,7 +1536,7 @@ func (s *Signer) RequireRemoteUpstream(ctx context.Context, pubkey string) error
 	if err != nil && !errors.Is(err, storage.ErrFrostKeyNotFound) {
 		return errUpstreamOnThisSigner
 	}
-	if err == nil && fk.OwnerID != "" && fk.CreatedBy != "import" {
+	if err == nil && fk.OwnerID != "" && fk.CreatedBy != storage.FrostKeyImported {
 		return errUpstreamOnThisSigner
 	}
 	s.keysLock.RLock()

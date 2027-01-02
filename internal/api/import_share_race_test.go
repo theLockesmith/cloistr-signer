@@ -41,6 +41,7 @@ func bundles(t *testing.T) (frost.ShareBundle, frost.ShareBundle) {
 			t.Fatal(err)
 		}
 		b.ShareData = hex.EncodeToString(res.SecretData[i])
+		keepSecret(t, b.GroupPublicKey, res.SecretData)
 		out[i] = *b
 	}
 	return out[0], out[1]

@@ -339,6 +339,7 @@ func (ps *PostgresStorage) migrate() error {
 	ALTER TABLE signer_web_sessions ADD COLUMN IF NOT EXISTS vault_token_lease_end TIMESTAMPTZ;
 	-- When the user last signed out everywhere; every replica reads it.
 	ALTER TABLE signer_web_accounts ADD COLUMN IF NOT EXISTS signed_out_at TIMESTAMPTZ;
+	ALTER TABLE signer_web_accounts ADD COLUMN IF NOT EXISTS sessions_ended_at TIMESTAMPTZ;
 	ALTER TABLE signer_web_accounts ADD COLUMN IF NOT EXISTS mfa_last_step BIGINT NOT NULL DEFAULT 0;
 	-- The web sign-in a grant belongs to, and the page it was approved on.
 	ALTER TABLE signer_permissions ADD COLUMN IF NOT EXISTS session_id TEXT NOT NULL DEFAULT '';
@@ -365,6 +366,13 @@ func (ps *PostgresStorage) migrate() error {
 	CREATE INDEX IF NOT EXISTS idx_signer_bunker_secrets_key_pubkey ON signer_bunker_secrets(key_pubkey);
 	CREATE INDEX IF NOT EXISTS idx_signer_bunker_secrets_secret ON signer_bunker_secrets(secret);
 	CREATE INDEX IF NOT EXISTS idx_signer_bunker_secrets_expires ON signer_bunker_secrets(expires_at);
+
+	-- What outlives a deleted account: a keyed hash of each of its keys and the time, so
+	-- that other apps end their sign-ins (SessionsEnded). Removed by itself.
+	CREATE TABLE IF NOT EXISTS signer_ended_accounts (
+		pubkey_hash TEXT PRIMARY KEY,
+		ended_at BIGINT NOT NULL
+	);
 
 	CREATE TABLE IF NOT EXISTS signer_settings (
 		key TEXT PRIMARY KEY,
@@ -1757,6 +1765,27 @@ func (ps *PostgresStorage) RecordSignOut(ctx context.Context, userID string) err
 	return ps.updateUserRow(ctx, `UPDATE signer_web_accounts SET signed_out_at = $1 WHERE id = $2`, time.Now(), userID)
 }
 
+func (ps *PostgresStorage) RecordSessionsEnded(ctx context.Context, userID string) error {
+	return ps.updateUserRow(ctx, `UPDATE signer_web_accounts SET sessions_ended_at = $1 WHERE id = $2`, time.Now(), userID)
+}
+
+func (ps *PostgresStorage) SessionsEnded(ctx context.Context, pubkey string) (at, deletedAt time.Time, err error) {
+	var last sql.NullTime
+	var accounts int
+	derived, err := derivedOwner(ctx, ps.db, "$1", pubkey, ps.DeriveUserPubkey)
+	if err != nil {
+		return at, deletedAt, err
+	}
+	if err := ps.db.QueryRowContext(ctx, `SELECT COUNT(*), MAX(sessions_ended_at) FROM signer_web_accounts WHERE id = $2 OR id IN `+ownersOf("$1"), pubkey, derived).Scan(&accounts, &last); err != nil {
+		return at, deletedAt, err
+	}
+	return sessionsEnded(ctx, ps.db, ps.secrets, "$1", pubkey, accounts, last.Time)
+}
+
+func (ps *PostgresStorage) ForgetEndedAccounts(ctx context.Context, now time.Time) (int, error) {
+	return forgetEndedAccounts(ctx, ps.db, "$1", now)
+}
+
 func (ps *PostgresStorage) SignOuts(ctx context.Context, since time.Time) (map[string]time.Time, error) {
 	rows, err := ps.db.QueryContext(ctx, `SELECT id, signed_out_at FROM signer_web_accounts WHERE signed_out_at > $1`, since)
 	if err != nil {
@@ -1787,7 +1816,11 @@ func (ps *PostgresStorage) updateUserRow(ctx context.Context, query string, args
 }
 
 func (ps *PostgresStorage) DeleteUser(ctx context.Context, id string) error {
-	found, err := deleteUserTx(ctx, ps.db, id, "$1", "signer_sessions", true)
+	derived, err := ps.DeriveUserPubkey(ctx, id)
+	if err != nil {
+		return err
+	}
+	found, err := deleteUserTx(ctx, ps.db, ps.secrets, id, derived, "$1", "signer_sessions", true)
 	if err == nil && !found {
 		return ErrUserNotFound
 	}
@@ -1795,7 +1828,11 @@ func (ps *PostgresStorage) DeleteUser(ctx context.Context, id string) error {
 }
 
 func (ps *PostgresStorage) CheckDeleteUser(ctx context.Context, id string) error {
-	_, err := deleteUserTx(ctx, ps.db, id, "$1", "signer_sessions", false)
+	derived, err := ps.DeriveUserPubkey(ctx, id)
+	if err != nil {
+		return err
+	}
+	_, err = deleteUserTx(ctx, ps.db, ps.secrets, id, derived, "$1", "signer_sessions", false)
 	return err
 }
 

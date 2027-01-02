@@ -3,6 +3,7 @@ package crypto
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -23,7 +24,8 @@ var (
 
 // Encryptor handles AES-256-GCM encryption/decryption
 type Encryptor struct {
-	gcm cipher.AEAD
+	gcm     cipher.AEAD
+	hashKey []byte // derived, see KeyedHash
 }
 
 // NewEncryptor creates a new Encryptor with the given hex-encoded key.
@@ -48,7 +50,21 @@ func NewEncryptor(hexKey string) (*Encryptor, error) {
 		return nil, fmt.Errorf("failed to create GCM: %w", err)
 	}
 
-	return &Encryptor{gcm: gcm}, nil
+	derive := hmac.New(sha256.New, key)
+	derive.Write([]byte("cloistr-signer keyed hash"))
+	return &Encryptor{gcm: gcm, hashKey: derive.Sum(nil)}, nil
+}
+
+// KeyedHash is a hash of value that nobody can compute, or check a guess against,
+// without the key. purpose keeps equal values apart in different places.
+func (e *Encryptor) KeyedHash(purpose, value string) string {
+	var key []byte
+	if e != nil {
+		key = e.hashKey
+	}
+	h := hmac.New(sha256.New, key)
+	h.Write([]byte(purpose + "\x00" + value))
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func (e *Encryptor) nonce() ([]byte, error) {

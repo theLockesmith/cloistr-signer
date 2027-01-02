@@ -44,6 +44,7 @@ import (
 
 // Handler manages HTTP API endpoints
 type Handler struct {
+	appSecrets       atomic.Pointer[[]appSecret] // see SetAppSecrets
 	config           *config.Config
 	signer           *signer.Signer
 	storage          storage.Storage
@@ -2766,7 +2767,7 @@ func (h *Handler) signOutEverywhere(ctx context.Context, userID, why string) (en
 	// Unregister user's Vault-encrypted keys from signer runtime
 	keysErr := h.unloadUserKeysEverywhere(ctx, userID)
 
-	err = errors.Join(endErr, consentErr, keysErr)
+	err = errors.Join(endErr, consentErr, keysErr, h.endAppSessions(ctx, userID))
 	if err != nil {
 		slog.Error("sign out everywhere: not complete", "user_id", userID, "reason", why, "error", err)
 	}
@@ -3158,7 +3159,7 @@ func (h *Handler) handleUserChangePassword(w http.ResponseWriter, r *http.Reques
 	stay, stayResp := h.regrantForSession(ctx, claims.SessionID)
 	ended, endErr := h.endSessions(ctx, user.ID, claims.SessionID)
 	dropped := h.revokeUserSeals(ctx, user.ID, "password changed")
-	endErr = errors.Join(endErr, h.unloadUserKeysEverywhere(ctx, user.ID))
+	endErr = errors.Join(endErr, h.unloadUserKeysEverywhere(ctx, user.ID), h.endAppSessions(ctx, user.ID))
 	if h.stay != nil {
 		var vaultToken string
 		if cur, err := h.storage.GetUserSession(ctx, claims.SessionID); err == nil && cur != nil {
@@ -3539,6 +3540,7 @@ func (h *Handler) handleUserSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		h.revokeUserSeals(ctx, claims.UserID, "all sessions revoked")
 		keysErr := h.unloadUserKeysEverywhere(ctx, claims.UserID)
+		keysErr = errors.Join(keysErr, h.endAppSessions(ctx, claims.UserID))
 		h.clearBrowserCookies(w, r, claims, started)
 		if keysErr != nil {
 			h.errorResponse(w, http.StatusInternalServerError, "all sessions are ended, but your keys may not be locked everywhere yet; sign in and sign out everywhere again")
@@ -6169,11 +6171,16 @@ func (h *Handler) handleImportFrostShare(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	var bundle frost.ShareBundle
-	if err := json.NewDecoder(r.Body).Decode(&bundle); err != nil {
+	var req struct {
+		frost.ShareBundle
+		// Proof is needed for a key that is not here yet: see verifyShareProof.
+		Proof *nostr.Event `json:"proof"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		h.errorResponse(w, http.StatusBadRequest, "invalid share bundle")
 		return
 	}
+	bundle := req.ShareBundle
 
 	checked, err := bundle.Check()
 	if err != nil {
@@ -6215,7 +6222,12 @@ func (h *Handler) handleImportFrostShare(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	} else {
-		// Key doesn't exist - create it, once the share is ready to store with it
+		// Key doesn't exist - create it, once the share is ready to store with it.
+		// A new key needs a signature by that key.
+		if !verifyShareProof(req.Proof, pubkey, claims.UserID, time.Now()) {
+			h.errorResponse(w, http.StatusForbidden, "a fresh signature by the key being imported is required (proof)")
+			return
+		}
 		frostKeyID = generateAPIID()
 		newKey = &storage.FrostKey{
 			ID:                 frostKeyID,
@@ -6226,7 +6238,7 @@ func (h *Handler) handleImportFrostShare(w http.ResponseWriter, r *http.Request)
 			GroupPublicKey:     checked.GroupPublicKey,
 			VerificationShares: checked.VerificationShares,
 			CreatedAt:          time.Now(),
-			CreatedBy:          "import",
+			CreatedBy:          storage.FrostKeyImported, // never counts in SessionsEnded
 			// OwnerID is the whole point of this change. Without it the key is
 			// ownerless, and an ownerless key is exempt from the guards on signing
 			// and export.
